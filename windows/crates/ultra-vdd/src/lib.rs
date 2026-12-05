@@ -1,0 +1,413 @@
+pub mod device;
+pub mod display_config;
+pub mod pipe_client;
+pub mod vdd_installer;
+pub mod vdd_settings;
+
+use serde::{Deserialize, Serialize};
+use std::time::{Duration, Instant};
+use tracing::{info, warn};
+use ultra_capture::MonitorInfo;
+
+pub use device::{
+    driver_package_staged, find_vdd_device, is_arm64_secure_boot, VddDevice, VDD_HARDWARE_ID,
+};
+pub use display_config::{
+    apply_monitor_mode, compute_extend_origin, detach_vdd_monitors, list_active_displays,
+    set_topology_extend, ActiveDisplay, ExtendPosition, ModeOutcome, TopologySnapshot,
+};
+pub use pipe_client::{
+    pipe_available, send_vdd_pipe_command, vdd_ping, vdd_reload_driver, vdd_set_display_count,
+    VDD_PIPE_PATH,
+};
+pub use vdd_installer::{find_bundled_vdd_script, launch_elevated_vdd_install};
+pub use vdd_settings::{ensure_vdd_resolution_xml, vdd_settings_path, write_vdd_settings, VDD_SETTINGS_PATH};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct VddStatus {
+    /// The `Root\MttVDD` device exists and its driver is running.
+    pub installed: bool,
+    pub device_present: bool,
+    /// Device Manager problem code when the device exists but failed to start.
+    pub problem_code: Option<u32>,
+    /// A MttVDD package is in the Windows driver store.
+    pub driver_staged: bool,
+    /// Windows code-integrity policy will refuse the driver (ARM64 + Secure Boot, not staged).
+    pub blocked_by_policy: bool,
+    pub settings_present: bool,
+    pub pipe_active: bool,
+    /// VDD monitors currently on the desktop.
+    pub active_virtual_monitors: usize,
+    /// Other non-primary displays (physical monitors, dummy plugs, other virtual displays).
+    pub secondary_physical_or_dummy_count: usize,
+}
+
+pub fn detect_vdd_status(monitors: &[MonitorInfo]) -> VddStatus {
+    let dev = find_vdd_device();
+    let displays = list_active_displays();
+    let active_virtual = displays.iter().filter(|d| d.is_vdd).count();
+    let secondary = monitors
+        .iter()
+        .filter(|m| !m.primary)
+        .count()
+        .saturating_sub(active_virtual);
+    let driver_staged = driver_package_staged();
+    VddStatus {
+        installed: dev.started,
+        device_present: dev.present,
+        problem_code: dev.problem_code,
+        driver_staged,
+        blocked_by_policy: !dev.started && !driver_staged && is_arm64_secure_boot(),
+        settings_present: vdd_settings_path().exists(),
+        pipe_active: dev.started && pipe_available(VDD_PIPE_PATH),
+        active_virtual_monitors: active_virtual,
+        secondary_physical_or_dummy_count: secondary,
+    }
+}
+
+/// Why Extend Mode could not be set up. `wire_code` is what the client receives.
+#[derive(Debug, thiserror::Error)]
+pub enum ExtendError {
+    #[error("this PC is ARM64 with Secure Boot on; Windows only loads Microsoft-signed display drivers, so the Virtual Display Driver is blocked")]
+    DriverBlockedByPolicy,
+    #[error("the Virtual Display Driver is not installed{0}")]
+    DriverMissing(String),
+    #[error("the virtual monitor did not attach: {0}")]
+    MonitorNotAttached(String),
+    #[error("Windows refused to extend the desktop: {0}")]
+    TopologyFailed(String),
+}
+
+impl ExtendError {
+    pub fn wire_code(&self) -> &'static str {
+        match self {
+            Self::DriverBlockedByPolicy => "EXTEND_DRIVER_BLOCKED",
+            Self::DriverMissing(_) => "EXTEND_NO_DRIVER",
+            Self::MonitorNotAttached(_) => "EXTEND_NOT_ATTACHED",
+            Self::TopologyFailed(_) => "EXTEND_TOPOLOGY_FAILED",
+        }
+    }
+
+    /// `CODE: human readable detail`, as sent in `ControlHandshake.error`.
+    pub fn wire_error(&self) -> String {
+        format!("{}: {}", self.wire_code(), self)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExtendTargetKind {
+    /// The MttVDD virtual monitor, sized to the tablet.
+    VirtualDisplay,
+    /// An existing physical monitor or HDMI/USB-C dummy plug, captured as-is.
+    ExternalDisplay,
+}
+
+/// Restores the desktop layout captured before Extend Mode changed it, when dropped.
+/// Call `keep()` to leave the extended layout in place instead.
+pub struct ExtendGuard {
+    snapshot: Option<TopologySnapshot>,
+    armed: bool,
+}
+
+impl ExtendGuard {
+    fn new(snapshot: Option<TopologySnapshot>) -> Self {
+        Self { snapshot, armed: true }
+    }
+
+    /// Leave the current (extended) layout as it is.
+    pub fn keep(mut self) {
+        self.armed = false;
+    }
+
+    /// Hand the saved layout to the next extend session without restoring in between.
+    fn into_snapshot(mut self) -> Option<TopologySnapshot> {
+        self.armed = false;
+        self.snapshot.take()
+    }
+}
+
+impl Drop for ExtendGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        if let Some(snapshot) = &self.snapshot {
+            if let Err(e) = snapshot.restore() {
+                warn!(err = %e, "could not restore the display layout after Extend Mode");
+            }
+        }
+    }
+}
+
+pub struct ExtendPreparation {
+    pub target_monitor_index: usize,
+    /// GDI/DXGI name of the extended monitor, e.g. `\\.\DISPLAY5`.
+    pub target_name: String,
+    pub kind: ExtendTargetKind,
+    pub mode: Option<ModeOutcome>,
+    /// Non-fatal problems worth showing in the host UI.
+    pub notes: Vec<String>,
+    pub monitors: Vec<MonitorInfo>,
+    pub guard: ExtendGuard,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ExtendRequest {
+    pub width: u32,
+    pub height: u32,
+    pub hz: u32,
+    pub position: ExtendPosition,
+    /// Fall back to an existing physical monitor / dummy plug when no VDD is usable.
+    pub allow_external: bool,
+}
+
+fn find_vdd_display() -> Option<ActiveDisplay> {
+    list_active_displays().into_iter().find(|d| d.is_vdd)
+}
+
+fn wait_for_vdd_display(timeout: Duration) -> Option<ActiveDisplay> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(d) = find_vdd_display() {
+            return Some(d);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// DXGI can lag a moment behind a topology change; wait for `name` to show up.
+fn wait_for_dxgi_output(name: &str, timeout: Duration) -> Option<Vec<MonitorInfo>> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Ok(mons) = ultra_capture::enumerate_monitors() {
+            if mons.iter().any(|m| m.name.eq_ignore_ascii_case(name)) {
+                return Some(mons);
+            }
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Makes a second monitor available for the tablet and returns which DXGI output to capture.
+///
+/// With the VDD running: ensure the tablet's mode is in `vdd_settings.xml` (reloading the driver
+/// if it changed), attach the virtual monitor, extend the desktop, then set its mode and position.
+/// Without it: optionally fall back to an existing external display. Any layout change is undone
+/// when the returned guard (or, on error, the internal one) is dropped.
+pub fn prepare_extend_display(
+    req: ExtendRequest,
+    previous: Option<ExtendGuard>,
+) -> Result<ExtendPreparation, ExtendError> {
+    let w = (req.width & !1).max(640);
+    let h = (req.height & !1).max(360);
+    let hz = req.hz.clamp(30, 144);
+
+    let snapshot = match previous.and_then(ExtendGuard::into_snapshot) {
+        Some(s) => Some(s),
+        None => match TopologySnapshot::capture() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                warn!(err = %e, "could not save display layout; it will not be restored");
+                None
+            }
+        },
+    };
+    let guard = ExtendGuard::new(snapshot);
+    let mut notes = Vec::new();
+    let dev = find_vdd_device();
+
+    if dev.started {
+        let settings = vdd_settings_path();
+        let changed = match write_vdd_settings(&settings, w, h, hz) {
+            Ok(c) => c,
+            Err(e) => {
+                notes.push(format!("Could not add {w}x{h}@{hz} to {}: {e}", settings.display()));
+                false
+            }
+        };
+        let pipe = pipe_available(VDD_PIPE_PATH);
+        let mut topo_err: Option<String> = None;
+
+        if changed && pipe {
+            info!(w, h, hz, "new mode added to vdd_settings.xml; reloading driver");
+            if let Err(e) = vdd_reload_driver(VDD_PIPE_PATH) {
+                notes.push(format!("Driver reload failed: {e}"));
+            } else {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+        }
+
+        let mut vdd = wait_for_vdd_display(Duration::from_millis(if changed { 2500 } else { 300 }));
+        if vdd.is_none() {
+            if let Err(e) = set_topology_extend() {
+                topo_err = Some(e.to_string());
+            }
+            vdd = wait_for_vdd_display(Duration::from_millis(800));
+        }
+        if vdd.is_none() && pipe {
+            // Monitor count may be 0 in the XML; ask for one (the driver reloads itself).
+            if let Err(e) = vdd_set_display_count(VDD_PIPE_PATH, 1) {
+                notes.push(format!("SETDISPLAYCOUNT failed: {e}"));
+            }
+            vdd = wait_for_vdd_display(Duration::from_millis(2500));
+            if vdd.is_none() {
+                if let Err(e) = set_topology_extend() {
+                    topo_err = Some(e.to_string());
+                }
+                vdd = wait_for_vdd_display(Duration::from_millis(800));
+            }
+        }
+
+        let Some(vdd) = vdd else {
+            return Err(match topo_err {
+                Some(e) => ExtendError::TopologyFailed(e),
+                None => ExtendError::MonitorNotAttached(
+                    "the driver is running but no virtual monitor appeared on the desktop".into(),
+                ),
+            });
+        };
+
+        let Some(monitors) = wait_for_dxgi_output(&vdd.gdi_name, Duration::from_millis(1500)) else {
+            return Err(ExtendError::MonitorNotAttached(format!(
+                "{} is active but DXGI does not list it",
+                vdd.gdi_name
+            )));
+        };
+        let mut mode = None;
+        if let Some(primary) = monitors.iter().find(|m| m.primary) {
+            let (x, y) = compute_extend_origin(primary, w, h, req.position);
+            match apply_monitor_mode(&vdd.gdi_name, x, y, w, h, hz) {
+                Ok(outcome) => {
+                    if outcome != ModeOutcome::Exact {
+                        notes.push(format!(
+                            "{w}x{h}@{hz} was not accepted; using {}",
+                            if outcome == ModeOutcome::SixtyHz { "60 Hz" } else { "the driver's current mode" }
+                        ));
+                    }
+                    mode = Some(outcome);
+                }
+                Err(e) => notes.push(format!("Could not set the virtual monitor's mode: {e}")),
+            }
+        }
+
+        let monitors = wait_for_dxgi_output(&vdd.gdi_name, Duration::from_millis(1500))
+            .unwrap_or(monitors);
+        let Some(target) = monitors
+            .iter()
+            .find(|m| m.name.eq_ignore_ascii_case(&vdd.gdi_name))
+        else {
+            return Err(ExtendError::MonitorNotAttached(format!(
+                "{} disappeared after setting its mode",
+                vdd.gdi_name
+            )));
+        };
+        info!(name = %target.name, w = target.width, h = target.height, "extend target: virtual display");
+        return Ok(ExtendPreparation {
+            target_monitor_index: target.index,
+            target_name: target.name.clone(),
+            kind: ExtendTargetKind::VirtualDisplay,
+            mode,
+            notes,
+            monitors,
+            guard,
+        });
+    }
+
+    if req.allow_external {
+        if let Some(prep) = find_external_display(&mut notes) {
+            return Ok(ExtendPreparation { notes, guard, ..prep });
+        }
+    }
+
+    if !dev.started && !driver_package_staged() && is_arm64_secure_boot() {
+        return Err(ExtendError::DriverBlockedByPolicy);
+    }
+    Err(ExtendError::DriverMissing(match (dev.present, dev.problem_code) {
+        (true, Some(code)) => format!(" (device present, Device Manager problem code {code})"),
+        (true, None) => " (device present but not started)".into(),
+        _ => String::new(),
+    }))
+}
+
+/// A physical monitor or dummy plug that is (or can be made) part of the extended desktop.
+/// Its mode is never changed; it is captured as-is.
+fn find_external_display(notes: &mut Vec<String>) -> Option<ExtendPreparation> {
+    let pick = |displays: &[ActiveDisplay], mons: &[MonitorInfo]| -> Option<MonitorInfo> {
+        displays
+            .iter()
+            .filter(|d| !d.is_vdd && !d.internal && !d.indirect)
+            .find_map(|d| {
+                mons.iter()
+                    .find(|m| !m.primary && m.name.eq_ignore_ascii_case(&d.gdi_name))
+                    .cloned()
+            })
+    };
+
+    let mons = ultra_capture::enumerate_monitors().ok()?;
+    let mut found = pick(&list_active_displays(), &mons);
+    let mut monitors = mons;
+    if found.is_none() {
+        // A dummy plug in Duplicate / second-screen-only shows up once the desktop is extended.
+        if set_topology_extend().is_err() {
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(400));
+        monitors = ultra_capture::enumerate_monitors().ok()?;
+        found = pick(&list_active_displays(), &monitors);
+    }
+    let target = found?;
+    notes.push(format!(
+        "No virtual display driver; extending onto existing display {} ({}x{})",
+        target.name, target.width, target.height
+    ));
+    info!(name = %target.name, "extend target: existing external display");
+    Some(ExtendPreparation {
+        target_monitor_index: target.index,
+        target_name: target.name.clone(),
+        kind: ExtendTargetKind::ExternalDisplay,
+        mode: None,
+        notes: Vec::new(),
+        monitors,
+        guard: ExtendGuard::new(None),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extend_errors_map_to_stable_wire_codes() {
+        assert_eq!(ExtendError::DriverBlockedByPolicy.wire_code(), "EXTEND_DRIVER_BLOCKED");
+        assert_eq!(ExtendError::DriverMissing(String::new()).wire_code(), "EXTEND_NO_DRIVER");
+        assert_eq!(ExtendError::MonitorNotAttached("x".into()).wire_code(), "EXTEND_NOT_ATTACHED");
+        assert_eq!(ExtendError::TopologyFailed("x".into()).wire_code(), "EXTEND_TOPOLOGY_FAILED");
+        let wire = ExtendError::DriverBlockedByPolicy.wire_error();
+        assert!(wire.starts_with("EXTEND_DRIVER_BLOCKED: "));
+        assert!(wire.contains("Secure Boot"));
+    }
+
+    /// Read-only probe of this machine: `cargo test -p ultra-vdd -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn live_status_probe() {
+        let mons = ultra_capture::enumerate_monitors().unwrap_or_default();
+        println!("monitors: {mons:#?}");
+        println!("active displays: {:#?}", list_active_displays());
+        println!("vdd device: {:?}", find_vdd_device());
+        println!("status: {:#?}", detect_vdd_status(&mons));
+    }
+
+    #[test]
+    fn kept_guard_does_not_restore() {
+        // A guard without a snapshot is inert either way; keep() must not panic.
+        ExtendGuard::new(None).keep();
+        assert!(ExtendGuard::new(None).into_snapshot().is_none());
+    }
+}

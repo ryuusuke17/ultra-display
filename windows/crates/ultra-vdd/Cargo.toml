@@ -1,0 +1,12 @@
+[package]
+name = "ultra-vdd"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+serde.workspace = true
+windows.workspace = true
+ultra-capture = { path = "../ultra-capture" }

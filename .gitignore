@@ -1,0 +1,35 @@
+# Build artifacts
+windows/target/
+**/target/
+*.pdb
+*.exe
+*.msi
+*.dll
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+.idea/
+*.iml
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+*.log
+
+# Release packaging & signing secrets
+dist/
+android/keystore/
+*.jks
+*.keystore
+packaging/vdd/offline/**/*.zip
+packaging/vdd/offline/**/*.exe
+packaging/vdd/offline/**/*.msi
+packaging/vdd/offline/**/*.sys
+packaging/vdd/offline/**/*.cat
+packaging/vdd/offline/**/*.cer
+packaging/vdd/offline/**/*.dll

@@ -1,0 +1,10 @@
+[package]
+name = "ultra-input"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+windows.workspace = true
+ultra-proto = { path = "../ultra-proto" }

@@ -1,0 +1,196 @@
+# CLAUDE.md — Ultra Display
+
+Guidance for Claude and developers working in this repository.
+
+## Project Overview
+
+**Ultra Display** turns an Android tablet or phone into a low-latency (up to 120 Hz) Windows second display with native Windows Ink stylus (pressure, tilt, hover, eraser, barrel buttons), 10-point multi-touch, hardware cursor overlay, and trackpad/keyboard shortcuts.
+
+- **Host (Windows 10/11, native x64 & ARM64)**: Rust workspace (`windows/`, edition 2021, `windows` crate `0.58`, `eframe`/`egui` GUI + Win32 tray).
+- **Client (Android 8.0+ / API 26–35)**: Kotlin + Jetpack Compose app (`android/`, AGP `8.7.3`, Kotlin `2.0.21`, Gradle `8.11.1`).
+- **Transports**: Wi-Fi / LAN / Mobile Hotspot / USB Tethering over UDP (`UDPv1`), and USB Debugging over ADB reverse TCP (`UDTv1`).
+- **Connection UX**: Zero-PIN direct LAN connection (1-tap discovered host or manual IP:Port) and automatic connect over USB ADB (`autoConnectUsb` persisted in `SharedPreferences("ultra_display_prefs")`, suppressed on manual exit via `StreamActivity.EXTRA_SUPPRESS_AUTO_CONNECT`).
+
+---
+
+## Repository Layout
+
+```text
+windows/                       # Rust Cargo workspace (resolver = "2")
+  Cargo.toml
+  crates/
+    ultra-proto/               # Wire protocol (UDPv1/UDTv1), Cauchy RS FEC, SPS patcher, ABR, X25519/ChaCha20
+    ultra-capture/             # DXGI Desktop Duplication, D3D11 VideoProcessor BGRA->NV12 ring, HW cursor
+    ultra-encode/              # Media Foundation hardware MFT encoder (HEVC/H.264) + SW fallback + NVENC probe
+    ultra-net/                 # NetServer (UDP + ADB TCP), adb reverse watcher, discovery, USB tether, Wi-Fi QoS
+    ultra-input/               # Win32 CreateSyntheticPointerDevice (PT_PEN/PT_TOUCH), SendInput mouse/kbd, UIPI
+    ultra-vdd/                 # Virtual Display Driver (MttVDD) config/pipe/installer + SetDisplayConfig topology
+    ultra-desktop/             # eframe/egui host dashboard, Win32 tray icon, main capture/encode/stream session
+android/                       # Kotlin + Jetpack Compose client (applicationId: com.ultradisplay.app)
+  app/src/main/java/com/ultradisplay/app/
+    MainActivity.kt            # Launcher activity + USB auto-connect exit suppression
+    protocol/                  # UltraProtocol.kt, ReedSolomonFec.kt (incl. FrameReassembler), UltraCrypto.kt
+    transport/                 # DiscoveryClient.kt, StreamClient.kt, PairedHostStore.kt
+    video/                     # LowLatencyDecoder.kt (async MediaCodec -> SurfaceView)
+    input/                     # InputController.kt, StylusMath.kt
+    ui/                        # HomeScreen.kt, StreamActivity.kt (non-exported), CursorOverlayView.kt
+  app/src/test/java/com/ultradisplay/app/
+    ProtocolAndFecTest.kt      # Protocol framing, CursorShape RLE, Cauchy FEC, reassembler tests
+    StylusMathTest.kt          # Stylus tilt/orientation/pressure math tests
+packaging/
+  build_release.ps1            # Builds & packages x64/ARM64 zips + signed APK into dist/ (+ optional Inno Setup)
+  windows/                     # Install-UltraDisplay.bat, install/uninstall PS1, UltraDisplay.iss
+  vdd/                         # install_vdd.{bat,ps1}, uninstall_vdd.ps1, stage_offline_vdd.ps1, offline/{x64,arm64}
+docs/
+  protocol.md                  # Wire protocol reference (note: source constants are authoritative; see invariants)
+  TESTING_GUIDE.md             # Manual QA & troubleshooting guide
+dist/                          # Packaged release artifacts (zips + APK)
+```
+
+---
+
+## Architecture & Data Flow
+
+1. **Capture (`ultra-capture`)**: `duplicator.rs` uses DXGI Desktop Duplication (`DuplicateOutput1` with fallback to `DuplicateOutput`) on a thread bound via `OpenInputDesktop`/`SetThreadDesktop`. `vproc.rs` converts BGRA to NV12 on the GPU via D3D11 `VideoProcessor` into an 8-texture ring (`NV12_RING_SIZE = 8`, explicit `Flush()`). Hardware cursor shape updates are FNV-1a hashed and RGBA32 RLE-encoded.
+2. **Encode (`ultra-encode`)**: `mf_encoder.rs` enumerates hardware Media Foundation MFTs (`HEVC` preferred, `H.264` fallback, software fallback) using `IMFDXGIDeviceManager` for zero-copy GPU input. Runs in strict low-latency IPPP mode (0 B-frames, 2s GOP, 200 KB VBV cap, cached VPS/SPS/PPS prepended to IDRs). `ultra-proto::sps_patcher` strips decoder reorder delay from Annex-B SPS NALs without shrinking DPB below live references.
+3. **Network & FEC (`ultra-net`, `ultra-proto` ↔ `StreamClient.kt`, `ReedSolomonFec.kt`)**:
+   - `NetServer` (`transport.rs`) binds UDP + loopback TCP on `DEFAULT_PORT = 48790` (auto-fallback `48790..=48800`) with 2 MB `SO_SNDBUF`/`SO_RCVBUF`.
+   - `adb_bridge.rs` polls for connected ADB devices and maintains `adb reverse tcp:<port> tcp:<port>`.
+   - `discovery.rs` broadcasts JSON beacons on UDP `DISCOVERY_PORT = 48789` across local subnets (`usb_tether.rs` classifies USB RNDIS/NCM vs Wi-Fi/LAN).
+   - `wifi_opt.rs` applies `WlanMediaStreamingGuard`, WMM QoS (`QosFlowGuard`), `MmcssThreadGuard`, `HighResTimerGuard`, and `MicroPacer` (smooth burst pacing up to 8–12 ms for large IDRs).
+   - `abr.rs` adjusts bitrate and FEC parity % from client `FeedbackTelemetry` delay-gradient and loss metrics.
+4. **Decode & Render (`LowLatencyDecoder.kt`, `StreamActivity.kt`, `CursorOverlayView.kt`)**:
+   - Async `MediaCodec` decodes directly onto `SurfaceView` (prefers hardware `c2.*`/`OMX.qcom.*`, sets `KEY_LOW_LATENCY = 1` on API 30+).
+   - Gates startup and recovery on an IDR frame (`awaitingIdr`) so corrupted partial GOPs are never rendered.
+   - `CursorOverlayView` renders the host hardware cursor independently of video frames for sub-frame pointer responsiveness.
+5. **Input (`InputController.kt`, `StylusMath.kt` → `ultra-input`)**:
+   - Stylus (`PT_PEN`) and multi-touch (`PT_TOUCH`) use native Win32 `CreateSyntheticPointerDevice` + `InjectSyntheticPointerInput` via `PenStateMachine` / `TouchStateMachine`.
+   - Relative trackpad mouse and keyboard shortcut chords (`MsgType::RelativeInput`) use `SendInput` (`mouse_kbd.rs`).
+   - UIPI (`ERROR_ACCESS_DENIED`) is detected and surfaced in the Windows host UI.
+6. **Display Topology & Extend Mode (`ultra-vdd`, `session.rs`)**:
+   - `ultra-vdd/src/lib.rs::prepare_extend_display` snapshots the active topology (`TopologySnapshot`, `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`), adds the tablet's mode to `vdd_settings.xml` (path from registry `VDDPATH`) and sends `RELOAD_DRIVER` if it changed, attaches/extends, then sets the VDD monitor's mode with fallback `(w,h,hz) -> (w,h,60) -> position-only`. The returned `ExtendGuard` restores the snapshot when dropped (disconnect, Mirror switch, failure) unless "auto-unload" is off.
+   - The VDD monitor is identified exactly via DisplayConfig target info (EDID `MTT`/`0x1337`, "VDD by MTT", path `MTT1337`) and matched to DXGI by GDI name; physical monitors and other indirect displays (spacedesk, GlideX) are never resized. Without a usable VDD, an existing non-indirect secondary display (dummy plug) is captured as-is.
+   - Extend failures reach the client as `ControlHandshake.error = "<CODE>: <detail>"` with `EXTEND_DRIVER_BLOCKED` / `EXTEND_NO_DRIVER` / `EXTEND_NOT_ATTACHED` / `EXTEND_TOPOLOGY_FAILED` (legacy `EXTEND_NO_VDD` is no longer sent). The client's handshake `mode` wins over the host GUI default.
+   - `StreamActivity.kt` displays an in-screen **"Switch to Mirror Mode"** recovery card if the host reports an Extend Mode error in `ControlHandshake.error`.
+
+---
+
+## Build, Test & Packaging Commands
+
+Run from the repository root (`c:\Users\Mikey\Documents\CodingProjects\Ultra Display`) in PowerShell.
+
+### Windows Host (Rust)
+
+Stop any running `ultra-desktop.exe` before building its target architecture (otherwise linking fails with `Access is denied`).
+
+```powershell
+# Build ARM64 release (Snapdragon / Windows on ARM)
+cargo build --manifest-path "windows/Cargo.toml" --release --target aarch64-pc-windows-msvc
+
+# Build x64 release
+cargo build --manifest-path "windows/Cargo.toml" --release --target x86_64-pc-windows-msvc
+
+# Run all Rust workspace unit tests (37 tests across 6 crates; uses loopback UDP & DXGI probe)
+# Read-only probe of this PC's VDD / display state:
+#   cargo test --manifest-path "windows/Cargo.toml" -p ultra-vdd -- --ignored --nocapture
+cargo test --manifest-path "windows/Cargo.toml" --workspace
+
+# Run host with verbose tracing logs
+$env:RUST_LOG = "debug"; .\windows\target\aarch64-pc-windows-msvc\release\ultra-desktop.exe
+```
+
+### Android Client (Kotlin / Gradle)
+
+Gradle dependencies are cached locally; `--no-daemon --offline` works without network access.
+
+```powershell
+# Run JVM unit tests (14 tests: ProtocolAndFecTest + StylusMathTest) and build signed release APK
+Push-Location android
+.\gradlew.bat testDebugUnitTest assembleRelease --no-daemon --offline
+Pop-Location
+```
+
+- Release signing reads `android/keystore/release.properties` (gitignored) or env vars `ULTRA_KEYSTORE_PATH`, `ULTRA_KEYSTORE_PASS`, `ULTRA_KEY_ALIAS`, `ULTRA_KEY_PASS`, falling back to debug signing if absent.
+- APK output: `android/app/build/outputs/apk/release/app-release.apk`.
+
+### Full Release Packaging
+
+```powershell
+# Builds x64, ARM64, and Android APK, then stages zips + APK into dist/
+.\packaging\build_release.ps1
+
+# Repackage existing build outputs into dist/ without recompiling
+.\packaging\build_release.ps1 -SkipBuild
+```
+
+Produces `dist/UltraDisplay-Windows-x64.zip`, `dist/UltraDisplay-Windows-ARM64.zip`, and `dist/UltraDisplay-Android-v0.1.0.apk` (plus Inno Setup installers if `ISCC.exe` is installed).
+
+### Live Device Testing (ADB)
+
+```powershell
+adb install -r dist\UltraDisplay-Android-v0.1.0.apk
+adb reverse tcp:48790 tcp:48790
+adb logcat -s UltraStream UltraDecoder UltraDiscovery
+
+# Reliable screenshot capture on Windows (avoid `cmd /c "adb exec-out ... > file"` CRLF corruption)
+adb shell screencap -p /sdcard/ultra_shot.png
+adb pull /sdcard/ultra_shot.png .
+```
+
+---
+
+## Cross-Language Protocol & Engineering Invariants
+
+Any change to wire structures, FEC math, or handshake JSON **must** be updated in lockstep between Rust (`windows/crates/ultra-proto/`) and Kotlin (`android/app/src/main/java/com/ultradisplay/app/protocol/`), and verified with both test suites.
+
+- **Authoritative Constants** (prefer source over `docs/protocol.md`, which has minor drift):
+  - Header: 16 bytes, little-endian, `MAGIC_VER = 0x5541`, `HEADER_SIZE = 16`, `VIDEO_SHARD_SUBHEADER_SIZE = 12`.
+  - Ports: `DISCOVERY_PORT = 48789`, `DEFAULT_PORT = 48790`, `DISCOVERY_MAGIC = "ULTRADISPLAY_V1"`.
+  - `UDTv1` (ADB TCP): 4-byte little-endian `u32` packet length prefix + exact `UDPv1` packet bytes.
+  - Message types: `0x01` `VideoShard`, `0x02` `CursorPos`, `0x03` `CursorShape`, `0x04` `PenInput`, `0x05` `TouchInput`, `0x06` `FeedbackTelemetry`, `0x07` `ControlHandshake`, `0x08` `Ping`, `0x09` `Pong`, `0x0A` `RelativeInput`.
+- **Cauchy Reed-Solomon FEC Invariants (`ultra-proto/src/fec.rs` ↔ `ReedSolomonFec.kt`)**:
+  - GF(2^8) primitive polynomial: `0x11D`.
+  - Nominal shard payload: `MAX_SHARD_PAYLOAD = 1200` B. For frames exceeding `k = 220` shards, shard payload stretches up to `1400` B (below 1500 B Ethernet MTU).
+  - `k <= 220`: Cauchy FEC active (`m <= 64`, `k + m <= 255`, up to ~308 KB keyframes with parity).
+  - `220 < k <= 1024`: Fast-path uncoded fragmentation (`m = 0`, up to ~1.4 MB rare scene-cut frames).
+  - Android `FrameReassembler` maintains an 8-slot thread-safe ring with dynamic slot array resizing to handle variable `k + m` up to 1024 without dropping concurrent in-flight frames.
+- **Crypto / Pairing State**:
+  - `ultra-proto/src/crypto.rs` and `UltraCrypto.kt` (X25519 + ChaCha20-Poly1305) are kept intact and unit-tested, while active sessions currently use direct zero-PIN LAN (`raw_lan = true`, no PIN prompts). Do not reintroduce blocking PIN dialogs unless explicitly requested.
+- **SPS Patcher (`ultra-proto/src/sps_patcher.rs`)**:
+  - When patching H.264/HEVC VUI timing/reordering fields for low latency, always preserve the encoder's actual DPB reference frame count; clamping DPB below live references causes severe inter-frame visual corruption on mobile decoders.
+
+---
+
+## Hardware, OS & Platform Gotchas
+
+- **Qualcomm Adreno / Snapdragon Media Foundation MFT (`mf_encoder.rs`)**:
+  - **Media-type ordering**: Output and input `IMFMediaType` (including `1:1` `MF_MT_PIXEL_ASPECT_RATIO`) **must** be configured before setting `ICodecAPI` properties, or Qualcomm's hardware MFT rejects calls with `E_INVALIDARG`.
+  - **Async output draining**: Always drain *all* queued `METransformHaveOutput` events into `Vec<EncodedPacket>` per tick; storing only the latest `Option<EncodedPacket>` drops P-frames during 120 Hz bursts and causes artifacts.
+  - **Keep `GradualIntraRefresh` and `LTRBufferControl` disabled**: On Adreno hardware MFTs these break `CODECAPI_AVEncVideoForceKeyFrame` and corrupt DPB state. Stick to clean IPPP + 2s GOP + `pending_idr` + 200 KB VBV cap.
+- **D3D11 GPU Ring Synchronization (`vproc.rs`)**:
+  - Keep `NV12_RING_SIZE = 8` and explicit `ID3D11DeviceContext::Flush()` after `VideoProcessorBlt` so asynchronous hardware encoding never reads a texture being overwritten by capture.
+- **Java `DatagramPacket` Length Truncation (`StreamClient.kt`, `DiscoveryClient.kt`)**:
+  - `DatagramSocket.receive(dp)` mutates `dp.length` to the size of the received datagram and keeps that smaller length for subsequent receives. **Always call `dp.setLength(buf.size)` before every `receive(dp)`** (otherwise a 16-byte `PONG` permanently truncates all subsequent video shards to 16 bytes).
+- **Windows UDP Send Hot Path (`transport.rs`)**:
+  - Never call `enumerate_local_interfaces()` / `GetAdaptersAddresses` per frame; `active_peer_is_usb_tether` is cached once in `set_active_peer`.
+  - Keep 2 MB `SO_SNDBUF`/`SO_RCVBUF` on the host UDP socket to prevent burst drops on large 120 Hz IDR frames.
+- **Windows 11 ARM64 Secure Boot + Virtual Display Driver (`ultra-vdd`)**:
+  - Official `VirtualDrivers/Virtual-Display-Driver` (`MttVDD` `26.12.3`, staged offline in `packaging/vdd/offline/{x64,arm64}`) is SignPath-signed. On **Windows 11 ARM64 with Secure Boot enabled**, Windows Driver Store rejects it with `0x800B0109` (`CERT_E_UNTRUSTEDROOT`) even when its certificate chain is imported into `LocalMachine\Root` and `TrustedPublisher`.
+  - On ARM64 with Secure Boot, Extend Mode requires either a Microsoft WHQL/Attestation-signed display driver, a physical second monitor, or a hardware HDMI/USB-C dummy display plug. `VddStatus::blocked_by_policy` detects this (native ARM64 + `UEFISecureBootEnabled=1` + no `mttvdd.inf_*` in the driver store); the host UI hides the install button and `install_vdd.ps1` exits with code `3` before changing anything. The installer no longer imports certificates into machine trust stores.
+  - A Miracast receiver on the tablet is not an alternative: Windows discovers Miracast/MICE sinks only via Wi-Fi Direct vendor IEs, which Android restricts to system apps (`OVERRIDE_WIFI_CONFIG`, `CONFIGURE_WIFI_DISPLAY`).
+  - `Start-Process -Verb RunAs` (used by `launch_elevated_vdd_install`) works from the interactive desktop GUI, not from non-interactive background shells.
+- **MttVDD Control Pipe (`ultra-vdd/src/pipe_client.rs`)**:
+  - `\\.\pipe\MTTVirtualDisplayPipe` is message-mode, one command per connection, UTF-16LE, prefix-matched (`wcsncmp`). Commands are `SETDISPLAYCOUNT <n>` (rewrites `<count>` and reloads) and `RELOAD_DRIVER`; neither replies. `PING` replies with narrow ASCII `PONG`. Never probe the pipe by opening it (that consumes the listening instance); use `WaitNamedPipeW`.
+- **Windows Pipeline Teardown (`session.rs`)**:
+  - Always drop and recreate capture + encoder pipelines cleanly on reconnect or mode/resolution change so stale DXGI/MFT state is never reused across sessions.
+  - Drop the pipeline *before* restoring/changing the display topology (`finish_extend`). After repeated `acquire_frame` errors the session re-resolves the captured output by GDI name and rebuilds, since topology changes reorder DXGI output indices.
+- **Win32 DPI & UIPI (`main.rs`, `ultra-input`)**:
+  - `enable_per_monitor_dpi_v2()` must run before window creation or coordinate queries.
+  - Synthetic pen/touch injection cannot target Administrator windows unless `ultra-desktop.exe` itself runs elevated.
+
+---
+
+## Known Issues & Open Items
+
+- **Extend Mode on ARM64 + Secure Boot**: needs a Microsoft-signed IddCx driver (own fork of the MIT VirtualDrivers driver, attestation-signed through Partner Center with an EV certificate). Until then those PCs get `EXTEND_DRIVER_BLOCKED` unless a physical monitor/dummy plug is attached. The Extend success path with MttVDD has only been unit-tested; verify it end to end on an x64 PC.
+- **Protocol Doc Drift (`docs/protocol.md`)**: Update the `K (1..=128)` shard cap (`k <= 220` FEC / `k <= 1024` uncoded) and legacy PIN/encryption notes when next revising docs.
