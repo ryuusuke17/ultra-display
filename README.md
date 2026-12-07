@@ -100,3 +100,7 @@ Release signing reads `android/keystore/release.properties` (not in the reposito
 | `packaging/` | Release build script, Windows installer scripts, virtual display driver files |
 | `docs/` | [Wire protocol](docs/protocol.md) and [testing guide](docs/TESTING_GUIDE.md) |
 | `assets/brand/` | Icon source files |
+
+## License
+
+[MIT](LICENSE). The virtual display driver files in `packaging/vdd/` come from [VirtualDrivers/Virtual-Display-Driver](https://github.com/VirtualDrivers/Virtual-Display-Driver) and keep their own license.
