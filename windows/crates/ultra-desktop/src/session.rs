@@ -428,6 +428,17 @@ fn run_session_loop(
         }
 
         if disconnect_requested.swap(false, Ordering::Relaxed) {
+            // Tell the tablet first, so it goes back to its home screen right away instead of
+            // waiting for its link-lost timeout. Over Wi-Fi each call sends two copies.
+            if let Some((peer, hs)) = &active_hs {
+                let mut bye = hs.clone();
+                bye.role = "host".into();
+                bye.device_name = ultra_net::discovery::host_name();
+                bye.error = format!("{}: {}", ultra_proto::HOST_DISCONNECTED, bye.device_name);
+                server.send_handshake_ack(peer, &bye);
+                server.send_handshake_ack(peer, &bye);
+                info!("told the tablet the PC ended the session");
+            }
             if let Some(pipe) = &mut pipeline {
                 pipe.injector.release_all();
             }

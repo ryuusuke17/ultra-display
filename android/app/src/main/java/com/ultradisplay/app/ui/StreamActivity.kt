@@ -25,12 +25,18 @@ import com.ultradisplay.app.transport.PairedHostStore
 import com.ultradisplay.app.transport.SavedHost
 import com.ultradisplay.app.transport.StreamClient
 import com.ultradisplay.app.transport.isExtendErrorCode
+import com.ultradisplay.app.transport.isHostDisconnectCode
 import com.ultradisplay.app.video.LowLatencyDecoder
 
 class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     companion object {
         const val EXTRA_SUPPRESS_AUTO_CONNECT = "suppressAutoConnect"
+        /** Status line for Home about why the session ended (e.g. the PC disconnected). */
+        const val EXTRA_STATUS_MESSAGE = "statusMessage"
     }
+
+    /** Set before finishing so Home can say why the session ended. */
+    private var exitStatus: String? = null
 
     private lateinit var viewportContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
@@ -453,6 +459,14 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             },
             onError = { msg, code ->
                 runOnUiThread {
+                    // The PC pressed Disconnect: no error card, go straight back to Home with a status.
+                    if (isHostDisconnectCode(code)) {
+                        if (!isFinishing) {
+                            exitStatus = msg
+                            finish()
+                        }
+                        return@runOnUiThread
+                    }
                     val (body, details) = splitDetails(msg)
                     setOverlay(
                         OverlayState.Error(
@@ -518,7 +532,12 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     }
 
     override fun finish() {
-        setResult(RESULT_OK, Intent().putExtra(EXTRA_SUPPRESS_AUTO_CONNECT, true))
+        setResult(
+            RESULT_OK,
+            Intent()
+                .putExtra(EXTRA_SUPPRESS_AUTO_CONNECT, true)
+                .putExtra(EXTRA_STATUS_MESSAGE, exitStatus)
+        )
         super.finish()
     }
 

@@ -27,10 +27,12 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Computer
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Usb
 import androidx.compose.material.icons.rounded.Wifi
@@ -88,6 +90,9 @@ fun HomeScreen(
     savedHostsVersion: Int = 0,
     onResetAutoConnectSuppress: () -> Unit = {},
     onThemeChange: (ThemeChoice) -> Unit = {},
+    /** One-line status from the last session (e.g. "The PC ended the connection"), or null. */
+    statusMessage: String? = null,
+    onDismissStatus: () -> Unit = {},
     onConnect: (StreamLaunchConfig) -> Unit
 ) {
     val context = LocalContext.current
@@ -150,6 +155,8 @@ fun HomeScreen(
                 hosts = hosts,
                 settings = settings,
                 savedHostsVersion = savedHostsVersion,
+                statusMessage = statusMessage,
+                onDismissStatus = onDismissStatus,
                 onSettingsChange = update,
                 onOpenSettings = { screen = Screen.SETTINGS },
                 onConnectHost = connectHost,
@@ -173,6 +180,8 @@ private fun ConnectScreen(
     hosts: List<DiscoveredHost>,
     settings: UserSettings,
     savedHostsVersion: Int,
+    statusMessage: String?,
+    onDismissStatus: () -> Unit,
     onSettingsChange: (UserSettings) -> Unit,
     onOpenSettings: () -> Unit,
     onConnectHost: (DiscoveredHost) -> Unit,
@@ -212,6 +221,10 @@ private fun ConnectScreen(
                         Icon(Icons.Rounded.Settings, contentDescription = "Settings")
                     }
                 }
+            }
+
+            if (statusMessage != null) {
+                item { SessionStatusBanner(statusMessage, onDismissStatus) }
             }
 
             item { SetupSummary(settings, onOpenSettings) }
@@ -540,4 +553,30 @@ internal fun positionLabel(pos: String): String = when (pos) {
     "above" -> "Above"
     "below" -> "Below"
     else -> "Right"
+}
+
+/** Why the last session ended, shown at the top of Home until closed or a new connection starts. */
+@Composable
+private fun SessionStatusBanner(message: String, onDismiss: () -> Unit) {
+    Surface(
+        color = MaterialTheme.colorScheme.secondaryContainer,
+        contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+        shape = RoundedCornerShape(20.dp),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier.padding(start = 16.dp, top = 8.dp, bottom = 8.dp, end = 4.dp)
+        ) {
+            Icon(Icons.Rounded.LinkOff, contentDescription = null)
+            Spacer(Modifier.width(12.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Disconnected", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                Text(message, style = MaterialTheme.typography.bodyMedium)
+            }
+            IconButton(onClick = onDismiss, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Rounded.Close, contentDescription = "Close")
+            }
+        }
+    }
 }

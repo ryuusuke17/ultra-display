@@ -76,6 +76,7 @@ dist/                          # Packaged release artifacts (zips + APK)
    - Beacon `vdd_blocked` means "Extend cannot work" (`blocked_by_policy && !extend_available()`), so a dummy plug clears the tablet's "Extend blocked" warning.
    - Repeated client handshakes (the client re-sends every 600 ms until acked) are coalesced per peer each loop tick, and a handshake identical to the running session's (`same_stream_request`) only re-sends the last ack. Never rebuild the pipeline for a duplicate.
    - Extend failures reach the client as `ControlHandshake.error = "<CODE>: <detail>"` with `EXTEND_DRIVER_BLOCKED` / `EXTEND_NO_DRIVER` / `EXTEND_NOT_ATTACHED` / `EXTEND_TOPOLOGY_FAILED` (legacy `EXTEND_NO_VDD` is no longer sent). The client's handshake `mode` wins over the host GUI default.
+   - Disconnect on the PC (Home button or tray) first sends the active peer a `ControlHandshake` with `error = "HOST_DISCONNECTED: <PC name>"` (`ultra_proto::HOST_DISCONNECTED` ↔ `HOST_DISCONNECTED_CODE` in `StreamClient.kt`), twice, so 4 copies over UDP. The tablet acts on the first copy: no error card, `StreamActivity` finishes with `EXTRA_STATUS_MESSAGE`, Home shows a "Disconnected" banner, and USB auto-connect stays suppressed. Without it the tablet waited for its 4 s link-lost timeout (Wi-Fi) or froze (USB).
    - `StreamActivity.kt` displays an in-screen **"Switch to Mirror Mode"** recovery card if the host reports an Extend Mode error in `ControlHandshake.error`.
 
 ---
@@ -109,7 +110,7 @@ $env:RUST_LOG = "debug"; .\windows\target\aarch64-pc-windows-msvc\release\ultra-
 Gradle dependencies are cached locally; `--no-daemon --offline` works without network access.
 
 ```powershell
-# Run JVM unit tests (30 tests: ProtocolAndFec, StylusMath, StreamResolution, ExtendErrorMapping, ConnectUiLogic) and build signed release APK
+# Run JVM unit tests (32 tests: ProtocolAndFec, StylusMath, StreamResolution, ExtendErrorMapping, HostDisconnect, ConnectUiLogic) and build signed release APK
 Push-Location android
 .\gradlew.bat testDebugUnitTest assembleRelease --no-daemon --offline
 Pop-Location

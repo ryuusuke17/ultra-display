@@ -35,6 +35,22 @@ data class StreamMetrics(
     val displayMode: String = "Mirror"
 )
 
+/**
+ * Sent by the PC (as `ControlHandshake.error`) when someone presses Disconnect on the PC.
+ * The host may append the PC's name after a colon: `HOST_DISCONNECTED: LAPTOP-123`.
+ */
+const val HOST_DISCONNECTED_CODE = "HOST_DISCONNECTED"
+
+/** True when [code] (raw `ControlHandshake.error`) means the PC ended the session on purpose. */
+fun isHostDisconnectCode(code: String?): Boolean =
+    code != null && code.substringBefore(':').trim().equals(HOST_DISCONNECTED_CODE, ignoreCase = true)
+
+/** Status line for Home after the PC ended the session; uses the PC name the host sent, if any. */
+fun hostDisconnectMessage(code: String): String {
+    val name = code.substringAfter(':', "").trim()
+    return if (name.isNotEmpty()) "$name ended the connection." else "The PC ended the connection."
+}
+
 /** Host handshake error codes for Extend Mode all start with this prefix. */
 const val EXTEND_ERROR_PREFIX = "EXTEND_"
 
@@ -296,6 +312,13 @@ class StreamClient(
             lastChallengedHostPubKey = ack.pubKeyB64
             val retryPkt = buildHandshake(ack.pubKeyB64)
             sendRawControlOrData(retryPkt)
+            return
+        }
+
+        if (isHostDisconnectCode(ack.error)) {
+            if (!running.getAndSet(false)) return
+            Log.i("UltraDisplay", "PC ended the session: ${ack.error}")
+            onError(hostDisconnectMessage(ack.error), ack.error)
             return
         }
 

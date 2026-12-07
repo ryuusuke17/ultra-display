@@ -24,6 +24,7 @@ class MainActivity : ComponentActivity() {
     private val discoveryClient = DiscoveryClient()
     private val suppressAutoConnect = mutableStateOf(false)
     private val savedHostsVersion = mutableIntStateOf(0)
+    private val sessionStatus = mutableStateOf<String?>(null)
 
     private val streamLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -32,6 +33,7 @@ class MainActivity : ComponentActivity() {
         if (result.data?.getBooleanExtra(StreamActivity.EXTRA_SUPPRESS_AUTO_CONNECT, false) == true) {
             suppressAutoConnect.value = true
         }
+        sessionStatus.value = result.data?.getStringExtra(StreamActivity.EXTRA_STATUS_MESSAGE)
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -63,7 +65,12 @@ class MainActivity : ComponentActivity() {
                     savedHostsVersion = savedHostsVersion.intValue,
                     onResetAutoConnectSuppress = { suppressAutoConnect.value = false },
                     onThemeChange = { themeChoice.value = it },
-                    onConnect = { cfg -> streamLauncher.launch(cfg.toIntent(this, StreamActivity::class.java)) }
+                    statusMessage = sessionStatus.value,
+                    onDismissStatus = { sessionStatus.value = null },
+                    onConnect = { cfg ->
+                        sessionStatus.value = null
+                        streamLauncher.launch(cfg.toIntent(this, StreamActivity::class.java))
+                    }
                 )
             }
         }
