@@ -19,6 +19,7 @@ import androidx.activity.ComponentActivity
 import androidx.compose.ui.platform.ComposeView
 import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.ultradisplay.app.input.InputController
+import com.ultradisplay.app.input.RemoteKeyboardView
 import com.ultradisplay.app.input.StylusMath
 import com.ultradisplay.app.protocol.UltraProtocol
 import com.ultradisplay.app.transport.PairedHostStore
@@ -45,6 +46,8 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var overlayView: ComposeView
     private lateinit var assistView: AssistiveFloatingView
     private lateinit var menuView: ComposeView
+    private lateinit var toolbarView: ComposeView
+    private lateinit var keyboardView: RemoteKeyboardView
     private lateinit var rootView: FrameLayout
     private lateinit var inputController: InputController
 
@@ -61,7 +64,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var streamWidth: Int = 1920
     private var streamHeight: Int = 1080
     private var showHud: Boolean = true
-    private var cursorOverlayEnabled: Boolean = true
+    /** The PC pointer is drawn only in Trackpad mode (see [applyCursorForMode]). */
+    private var cursorOverlayEnabled: Boolean = false
+    private var controlsStyle: ControlsStyle = ControlsStyle.FLOATING
     private var hostName: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -70,7 +75,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         requestHighestRefreshRate()
 
         showHud = intent.getBooleanExtra(LaunchExtras.SHOW_HUD, false)
-        cursorOverlayEnabled = intent.getBooleanExtra(LaunchExtras.HARDWARE_CURSOR, true)
+        controlsStyle = ControlsStyle.fromName(intent.getStringExtra(LaunchExtras.CONTROLS_STYLE))
 
         val curve = runCatching {
             StylusMath.PressureCurve.valueOf(intent.getStringExtra(LaunchExtras.PRESSURE_CURVE) ?: "LINEAR")
@@ -87,8 +92,9 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         hostName = intent.getStringExtra(LaunchExtras.HOST_NAME)
             ?: intent.getStringExtra(LaunchExtras.HOST_IP) ?: "your PC"
         ui.showHud.value = showHud
-        ui.cursorOn.value = cursorOverlayEnabled
         ui.touchMode.value = touchMode
+        cursorOverlayEnabled = touchMode == InputController.TouchInputMode.TRACKPAD
+        ui.toolbarTucked.value = AppPrefs.prefs(this).getBoolean(AppPrefs.KEY_TOOLBAR_TUCKED, false)
 
         inputController = InputController(
             pressureCurve = curve,
@@ -155,13 +161,34 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         val assist = assistActions()
         assistView = AssistiveFloatingView(this, assist).apply {
-            visibility = View.INVISIBLE // shown once placed at its saved position
+            // Shown once placed at its saved position; never in the toolbar style.
+            visibility = if (controlsStyle == ControlsStyle.FLOATING) View.INVISIBLE else View.GONE
         }
         menuView = ComposeView(this).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent { if (ui.menuOpen.value) AssistiveMenu(ui, assist) }
             visibility = View.GONE
         }
+        val toolbarOnRight = AppPrefs.prefs(this).getBoolean(AppPrefs.KEY_ASSIST_EDGE_RIGHT, true)
+        toolbarView = ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent {
+                StreamToolbar(ui, assist, onRight = toolbarOnRight, onTuckedChange = { tucked ->
+                    ui.toolbarTucked.value = tucked
+                    AppPrefs.prefs(this@StreamActivity).edit().putBoolean(AppPrefs.KEY_TOOLBAR_TUCKED, tucked).apply()
+                })
+            }
+            visibility = if (controlsStyle == ControlsStyle.TOOLBAR) View.VISIBLE else View.GONE
+        }
+        keyboardView = RemoteKeyboardView(
+            this,
+            sendText = { unit ->
+                client?.sendRelativeInput(
+                    UltraProtocol.RelativeInput(kind = UltraProtocol.REL_KIND_TEXT, buttonsOrMods = 0, dxOrVk = unit)
+                )
+            },
+            sendKey = { vk -> sendChord(0, vk) }
+        )
         overlayView = ComposeView(this).apply {
             setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
             setContent { StreamOverlay(ui, overlayActions()) }
@@ -208,6 +235,17 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                 Gravity.TOP or Gravity.START
             )
         )
+        // Toolbar style: a wrap-content bar on the saved side, so only the bar takes touches.
+        root.addView(
+            toolbarView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER_VERTICAL or (if (toolbarOnRight) Gravity.END else Gravity.START)
+            )
+        )
+        // Invisible 1 px target for the tablet keyboard (see RemoteKeyboardView).
+        root.addView(keyboardView, FrameLayout.LayoutParams(1, 1, Gravity.TOP or Gravity.START))
         // Full-screen only while the menu is open.
         root.addView(
             menuView,
@@ -247,16 +285,14 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             assistView.translationY = (assistView.translationY + dy).coerceIn(minAssistY(), maxAssistY())
         },
         onDragEnd = { snapAssistToEdge() },
-        onMenuOpenChanged = { open ->
-            ui.menuOpen.value = open
-            menuView.visibility = if (open) View.VISIBLE else View.GONE
-            assistView.visibility = if (open) View.INVISIBLE else View.VISIBLE
-        },
+        onMenuOpenChanged = { open -> setMenuOpen(open, keysOnly = false) },
+        onOpenShortcuts = { setMenuOpen(true, keysOnly = true) },
         onCycleTouchMode = {
             val modes = InputController.TouchInputMode.entries
             val next = modes[(inputController.touchMode.ordinal + 1) % modes.size]
             inputController.touchMode = next
             ui.touchMode.value = next
+            applyCursorForMode(next)
             // Remember it for the next connection too.
             AppPrefs.prefs(this).edit().putString(AppPrefs.KEY_TOUCH_MODE, next.name).apply()
         },
@@ -267,15 +303,26 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             AppPrefs.prefs(this).edit().putBoolean(AppPrefs.KEY_SHOW_HUD, showHud).apply()
             updateHudVisibility()
         },
-        onToggleCursor = {
-            cursorOverlayEnabled = !cursorOverlayEnabled
-            ui.cursorOn.value = cursorOverlayEnabled
-            cursorOverlay.setOverlayEnabled(cursorOverlayEnabled)
-        },
+        onShowKeyboard = { keyboardView.show() },
         onRefreshImage = { client?.requestIdr() },
         onKeyChord = { mods, vk -> sendChord(mods, vk) },
         onExit = { finish() }
     )
+
+    private fun setMenuOpen(open: Boolean, keysOnly: Boolean) {
+        if (open) ui.menuKeysOnly.value = keysOnly
+        ui.menuOpen.value = open
+        menuView.visibility = if (open) View.VISIBLE else View.GONE
+        if (controlsStyle == ControlsStyle.FLOATING) {
+            assistView.visibility = if (open) View.INVISIBLE else View.VISIBLE
+        }
+    }
+
+    /** The PC pointer is only useful when a finger moves it like a mouse: show it in Trackpad mode. */
+    private fun applyCursorForMode(mode: InputController.TouchInputMode) {
+        cursorOverlayEnabled = mode == InputController.TouchInputMode.TRACKPAD
+        cursorOverlay.setOverlayEnabled(cursorOverlayEnabled)
+    }
 
     private fun assistMargin(): Float = dp(8f)
 
@@ -295,7 +342,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         val frac = p.getFloat(AppPrefs.KEY_ASSIST_Y, 0.25f).coerceIn(0f, 1f)
         assistView.translationX = if (right) maxAssistX() else assistMargin()
         assistView.translationY = minAssistY() + (maxAssistY() - minAssistY()) * frac
-        if (!ui.menuOpen.value) assistView.visibility = View.VISIBLE
+        if (!ui.menuOpen.value && controlsStyle == ControlsStyle.FLOATING) assistView.visibility = View.VISIBLE
     }
 
     /** Springs the button to the nearer left/right side and remembers where it is. */
@@ -531,7 +578,14 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         decoder = null
     }
 
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        // The keyboard or a dialog can bring the system bars back; hide them again.
+        if (hasFocus) enableImmersiveFullscreen()
+    }
+
     override fun finish() {
+        if (::keyboardView.isInitialized) keyboardView.hide()
         setResult(
             RESULT_OK,
             Intent()

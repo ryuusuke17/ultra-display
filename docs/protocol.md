@@ -105,9 +105,9 @@ Max shard payload is `1200` bytes (`MAX_SHARD_PAYLOAD = 1200`) to avoid IP fragm
 ### `0x0A` RelativeInput (12-byte payload, 28 bytes total)
 | Offset | Size | Field | Description |
 | :--- | :---: | :--- | :--- |
-| `16` | 1 | `kind` | `0` = Relative Mouse / Trackpad, `1` = Keyboard Shortcut Chord |
+| `16` | 1 | `kind` | `0` = Relative Mouse / Trackpad, `1` = Keyboard Shortcut Chord, `2` = Text (one UTF-16 code unit, typed with `KEYEVENTF_UNICODE`; surrogate pairs as two packets in order; older hosts ignore it) |
 | `17` | 1 | `buttons_or_mods` | `kind == 0`: bit 0 `LEFT_DOWN`, bit 1 `LEFT_UP`, bit 2 `RIGHT_DOWN`, bit 3 `RIGHT_UP`, bit 4 `MIDDLE_DOWN`, bit 5 `MIDDLE_UP`<br>`kind == 1`: bit 0 `CTRL`, bit 1 `SHIFT`, bit 2 `ALT`, bit 3 `WIN` |
-| `18` | 2 | `dx_or_vk` | `i16` relative X pixels (`kind == 0`) or Win32 virtual-key code (`kind == 1`) |
+| `18` | 2 | `dx_or_vk` | `i16` relative X pixels (`kind == 0`), Win32 virtual-key code (`kind == 1`), or raw `u16` UTF-16 code unit (`kind == 2`) |
 | `20` | 2 | `dy` | `i16` relative Y pixels |
 | `22` | 2 | `wheel_y` | `i16` vertical scroll wheel delta |
 | `24` | 2 | `wheel_x` | `i16` horizontal scroll wheel delta |

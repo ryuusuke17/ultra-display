@@ -116,7 +116,7 @@ fun HomeScreen(
             maxBitrateKbps = settings.bitrateMbps * 1000,
             preferHevc = settings.preferHevc,
             showHud = settings.showHud,
-            hardwareCursor = settings.hardwareCursor,
+            controlsStyle = settings.controlsStyle,
             pressureCurve = settings.pressureCurve,
             palmRejection = settings.palmRejection,
             sideButton = settings.sideButton,

@@ -699,6 +699,8 @@ impl RelativeInput {
     pub const SIZE: usize = 12;
     pub const KIND_MOUSE: u8 = 0;
     pub const KIND_KEY_CHORD: u8 = 1;
+    /// Types one UTF-16 code unit (`dx_or_vk` as u16) as text; surrogate pairs come as two packets in order.
+    pub const KIND_TEXT: u8 = 2;
 
     pub fn encode_packet(&self, seq: u32, timestamp_us: u64) -> Vec<u8> {
         let mut out = vec![0u8; HEADER_SIZE + Self::SIZE];
@@ -854,6 +856,23 @@ mod tests {
         let pkt = rel_key.encode_packet(102, 3_000);
         let (_, body) = PacketHeader::parse(&pkt).unwrap();
         assert_eq!(RelativeInput::parse_payload(body).unwrap(), rel_key);
+
+        // 'é' and a high surrogate (above i16::MAX) survive the round trip as raw u16 units.
+        for unit in [0x00E9u16, 0xD83D] {
+            let rel_text = RelativeInput {
+                kind: RelativeInput::KIND_TEXT,
+                buttons_or_mods: 0,
+                dx_or_vk: unit as i16,
+                dy: 0,
+                wheel_y: 0,
+                wheel_x: 0,
+            };
+            let pkt = rel_text.encode_packet(103, 4_000);
+            let (_, body) = PacketHeader::parse(&pkt).unwrap();
+            let parsed = RelativeInput::parse_payload(body).unwrap();
+            assert_eq!(parsed, rel_text);
+            assert_eq!(parsed.dx_or_vk as u16, unit);
+        }
     }
 
     #[test]

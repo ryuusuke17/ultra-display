@@ -49,6 +49,8 @@ object UltraProtocol {
 
     const val REL_KIND_MOUSE = 0
     const val REL_KIND_KEY_CHORD = 1
+    /** Types one UTF-16 code unit (dxOrVk); surrogate pairs go as two packets in order. */
+    const val REL_KIND_TEXT = 2
 
     const val MOUSE_LEFT_DOWN = 1 shl 0
     const val MOUSE_LEFT_UP = 1 shl 1

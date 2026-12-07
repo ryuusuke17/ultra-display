@@ -176,6 +176,17 @@ class ProtocolAndFecTest {
         )
         assertEquals(28, relPkt.size)
         assertEquals(UltraProtocol.MSG_RELATIVE_INPUT, UltraProtocol.parseHeader(relPkt, 0, relPkt.size)!!.msgType)
+
+        // Text kind: one UTF-16 unit as raw u16 in dxOrVk (bytes 18..19), matching Rust KIND_TEXT = 2.
+        val textPkt = UltraProtocol.encodeRelativeInputPacket(
+            UltraProtocol.RelativeInput(kind = UltraProtocol.REL_KIND_TEXT, buttonsOrMods = 0, dxOrVk = 0xD83D),
+            seq = 10L,
+            tsUs = 1_000L
+        )
+        assertEquals(28, textPkt.size)
+        assertEquals(2, textPkt[16].toInt())
+        assertEquals(0x3D, textPkt[18].toInt() and 0xFF)
+        assertEquals(0xD8, textPkt[19].toInt() and 0xFF)
     }
 
     @Test

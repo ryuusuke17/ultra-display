@@ -92,12 +92,24 @@ fun SettingsScreen(
             item { PenTouchSection(settings, showPen = isTablet || hasStylus, onChange = onChange) }
             item {
                 SectionCard(title = "On screen") {
-                    SwitchRow(
-                        title = "Show the PC's mouse pointer",
-                        detail = "Draws the pointer on this device so it moves without delay",
-                        checked = settings.hardwareCursor,
-                        onChange = { onChange(settings.copy(hardwareCursor = it)) }
+                    FieldLabel("Controls", "How the stream buttons appear")
+                    Segmented(
+                        options = listOf(
+                            ControlsStyle.FLOATING to "Floating button",
+                            ControlsStyle.TOOLBAR to "Toolbar"
+                        ),
+                        selected = settings.controlsStyle,
+                        onSelect = { onChange(settings.copy(controlsStyle = it)) }
                     )
+                    Text(
+                        when (settings.controlsStyle) {
+                            ControlsStyle.FLOATING -> "One small button you can drag anywhere. Tap it to open the menu."
+                            ControlsStyle.TOOLBAR -> "All buttons in a bar on the side of the screen. Tap the handle to tuck it away."
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                     SwitchRow(
                         title = "Show connection stats",
                         detail = "Frame rate, speed and delay in a corner of the screen",

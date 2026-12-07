@@ -1,7 +1,7 @@
 use ultra_proto::packet::{key_mods, mouse_buttons, RelativeInput};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-    KEYEVENTF_KEYUP, MOUSEINPUT, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEINPUT, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
     MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT,
 };
@@ -10,6 +10,7 @@ pub fn inject_relative_input(rel: &RelativeInput) {
     match rel.kind {
         RelativeInput::KIND_MOUSE => inject_mouse(rel),
         RelativeInput::KIND_KEY_CHORD => inject_key_chord(rel.buttons_or_mods, rel.dx_or_vk as u16),
+        RelativeInput::KIND_TEXT => inject_text_unit(rel.dx_or_vk as u16),
         _ => {}
     }
 }
@@ -137,5 +138,29 @@ fn inject_key_chord(mods: u8, vk: u16) {
         unsafe {
             let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
         }
+    }
+}
+
+/// Types one UTF-16 code unit with KEYEVENTF_UNICODE, so any character reaches the focused
+/// window whatever the PC's keyboard layout. Surrogate pairs arrive as two calls in order.
+fn inject_text_unit(unit: u16) {
+    if unit == 0 {
+        return;
+    }
+    let input = |flags: KEYBD_EVENT_FLAGS| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: VIRTUAL_KEY(0),
+                wScan: unit,
+                dwFlags: flags,
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    };
+    let inputs = [input(KEYEVENTF_UNICODE), input(KEYEVENTF_UNICODE | KEYEVENTF_KEYUP)];
+    unsafe {
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
 }

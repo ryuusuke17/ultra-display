@@ -16,7 +16,7 @@ data class StreamLaunchConfig(
     val maxBitrateKbps: Int,
     val preferHevc: Boolean,
     val showHud: Boolean,
-    val hardwareCursor: Boolean,
+    val controlsStyle: ControlsStyle = ControlsStyle.FLOATING,
     val pressureCurve: StylusMath.PressureCurve,
     val palmRejection: InputController.PalmRejectionMode,
     val sideButton: InputController.SideButtonAction,
@@ -37,7 +37,7 @@ data class StreamLaunchConfig(
         putExtra(LaunchExtras.MAX_BITRATE_KBPS, maxBitrateKbps)
         putExtra(LaunchExtras.PREFER_HEVC, preferHevc)
         putExtra(LaunchExtras.SHOW_HUD, showHud)
-        putExtra(LaunchExtras.HARDWARE_CURSOR, hardwareCursor)
+        putExtra(LaunchExtras.CONTROLS_STYLE, controlsStyle.name)
         putExtra(LaunchExtras.PRESSURE_CURVE, pressureCurve.name)
         putExtra(LaunchExtras.PALM_REJECTION, palmRejection.name)
         putExtra(LaunchExtras.SIDE_BUTTON, sideButton.name)
@@ -61,7 +61,7 @@ object LaunchExtras {
     const val MAX_BITRATE_KBPS = "maxBitrateKbps"
     const val PREFER_HEVC = "preferHevc"
     const val SHOW_HUD = "showHud"
-    const val HARDWARE_CURSOR = "hardwareCursor"
+    const val CONTROLS_STYLE = "controlsStyle"
     const val PRESSURE_CURVE = "pressureCurve"
     const val PALM_REJECTION = "palmRejection"
     const val SIDE_BUTTON = "sideButton"
@@ -83,7 +83,7 @@ data class UserSettings(
     val bitrateMbps: Int = 40,
     val preferHevc: Boolean = true,
     val showHud: Boolean = false,
-    val hardwareCursor: Boolean = true,
+    val controlsStyle: ControlsStyle = ControlsStyle.FLOATING,
     val pressureCurve: StylusMath.PressureCurve = StylusMath.PressureCurve.LINEAR,
     val palmRejection: InputController.PalmRejectionMode = InputController.PalmRejectionMode.SMART,
     val sideButton: InputController.SideButtonAction = InputController.SideButtonAction.BARREL,
@@ -92,6 +92,16 @@ data class UserSettings(
     val theme: ThemeChoice = ThemeChoice.SYSTEM,
     val resolution: StreamResolution = StreamResolution.FULL,
 )
+
+/** How the stream controls appear: a floating button that opens the menu, or a side toolbar. */
+enum class ControlsStyle {
+    FLOATING,
+    TOOLBAR;
+
+    companion object {
+        fun fromName(name: String?): ControlsStyle = entries.firstOrNull { it.name == name } ?: FLOATING
+    }
+}
 
 /**
  * Stream size, as a share of this device's screen. The PC streams at the smaller of this and its
@@ -143,7 +153,8 @@ object AppPrefs {
     const val KEY_BITRATE_MBPS = "bitrate_mbps" // stored as Float for compatibility with v0.1.0
     const val KEY_PREFER_HEVC = "prefer_hevc"
     const val KEY_SHOW_HUD = "show_hud"
-    const val KEY_HARDWARE_CURSOR = "hardware_cursor"
+    const val KEY_CONTROLS_STYLE = "controls_style"
+    const val KEY_TOOLBAR_TUCKED = "toolbar_tucked"
     const val KEY_PRESSURE_CURVE = "pressure_curve"
     const val KEY_PALM_REJECTION = "palm_rejection"
     const val KEY_SIDE_BUTTON = "side_button"
@@ -169,7 +180,7 @@ object AppPrefs {
                 .getOrDefault(d.bitrateMbps.toFloat()).toInt().coerceIn(5, 100),
             preferHevc = p.getBoolean(KEY_PREFER_HEVC, d.preferHevc),
             showHud = p.getBoolean(KEY_SHOW_HUD, d.showHud),
-            hardwareCursor = p.getBoolean(KEY_HARDWARE_CURSOR, d.hardwareCursor),
+            controlsStyle = enumOr(p.getString(KEY_CONTROLS_STYLE, null), d.controlsStyle),
             pressureCurve = enumOr(p.getString(KEY_PRESSURE_CURVE, null), d.pressureCurve),
             palmRejection = enumOr(p.getString(KEY_PALM_REJECTION, null), d.palmRejection),
             sideButton = enumOr(p.getString(KEY_SIDE_BUTTON, null), d.sideButton),
@@ -188,7 +199,7 @@ object AppPrefs {
             .putFloat(KEY_BITRATE_MBPS, s.bitrateMbps.toFloat())
             .putBoolean(KEY_PREFER_HEVC, s.preferHevc)
             .putBoolean(KEY_SHOW_HUD, s.showHud)
-            .putBoolean(KEY_HARDWARE_CURSOR, s.hardwareCursor)
+            .putString(KEY_CONTROLS_STYLE, s.controlsStyle.name)
             .putString(KEY_PRESSURE_CURVE, s.pressureCurve.name)
             .putString(KEY_PALM_REJECTION, s.palmRejection.name)
             .putString(KEY_SIDE_BUTTON, s.sideButton.name)

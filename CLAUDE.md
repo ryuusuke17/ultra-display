@@ -33,10 +33,10 @@ android/                       # Kotlin + Jetpack Compose client (applicationId:
     protocol/                  # UltraProtocol.kt, ReedSolomonFec.kt (incl. FrameReassembler), UltraCrypto.kt
     transport/                 # DiscoveryClient.kt, StreamClient.kt, PairedHostStore.kt
     video/                     # LowLatencyDecoder.kt (async MediaCodec -> SurfaceView)
-    input/                     # InputController.kt, StylusMath.kt
+    input/                     # InputController.kt, StylusMath.kt, RemoteKeyboard.kt (tablet keyboard -> PC)
     ui/                        # HomeScreen.kt (Connect), SettingsScreen.kt, Components.kt, AppPrefs.kt (prefs + LaunchExtras + StreamResolution),
                                # StreamActivity.kt (non-exported) + StreamOverlays.kt (overlays), AssistiveFloatingView.kt (floating button,
-                               # a plain View so it always claims its touches), AssistiveButton.kt (3x3 Compose menu), CursorOverlayView.kt, theme/Theme.kt
+                               # a plain View so it always claims its touches), AssistiveButton.kt (3x3 Compose menu + shared streamControls), StreamToolbar.kt (toolbar style), CursorOverlayView.kt, theme/Theme.kt
   app/src/test/java/com/ultradisplay/app/
     ProtocolAndFecTest.kt      # Protocol framing, CursorShape RLE, Cauchy FEC, reassembler tests
     StylusMathTest.kt          # Stylus tilt/orientation/pressure math tests
@@ -65,10 +65,12 @@ dist/                          # Packaged release artifacts (zips + APK)
 4. **Decode & Render (`LowLatencyDecoder.kt`, `StreamActivity.kt`, `CursorOverlayView.kt`)**:
    - Async `MediaCodec` decodes directly onto `SurfaceView` (prefers hardware `c2.*`/`OMX.qcom.*`, sets `KEY_LOW_LATENCY = 1` on API 30+).
    - Gates startup and recovery on an IDR frame (`awaitingIdr`) so corrupted partial GOPs are never rendered.
-   - `CursorOverlayView` renders the host hardware cursor independently of video frames for sub-frame pointer responsiveness.
+   - `CursorOverlayView` renders the host hardware cursor independently of video frames for sub-frame pointer responsiveness. It is shown only in Trackpad touch mode (`StreamActivity.applyCursorForMode`); there is no setting or menu button for it.
+   - Stream controls: Settings > On screen > Controls picks the floating button (`AssistiveFloatingView` + `AssistiveMenu`) or a side toolbar (`StreamToolbar.kt`, wrap-content so only the bar takes touches, tuckable). Both draw the same buttons from `streamControls(...)` in `AssistiveButton.kt`; change that list, not each layout.
 5. **Input (`InputController.kt`, `StylusMath.kt` → `ultra-input`)**:
    - Stylus (`PT_PEN`) and multi-touch (`PT_TOUCH`) use native Win32 `CreateSyntheticPointerDevice` + `InjectSyntheticPointerInput` via `PenStateMachine` / `TouchStateMachine`.
    - Relative trackpad mouse and keyboard shortcut chords (`MsgType::RelativeInput`) use `SendInput` (`mouse_kbd.rs`).
+   - The Keyboard button opens the tablet's own keyboard through `RemoteKeyboardView` (`input/RemoteKeyboard.kt`, an invisible 1 px editor; visible-password + no suggestions so keys go out at once). Text goes out as `KIND_TEXT` units, Backspace/Enter/arrows as VK chords; a changing composing word is turned into Backspaces + retyped tail (`RemoteKeyMapping.composeDelta`). `StreamActivity` uses `adjustNothing` so the keyboard covers the picture instead of resizing it.
    - UIPI (`ERROR_ACCESS_DENIED`) is detected and surfaced in the Windows host UI.
 6. **Display Topology & Extend Mode (`ultra-vdd`, `session.rs`)**:
    - `ultra-vdd/src/lib.rs::prepare_extend_display` snapshots the active topology (`TopologySnapshot`, `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`), adds the tablet's mode to `vdd_settings.xml` (path from registry `VDDPATH`) and sends `RELOAD_DRIVER` if it changed, attaches/extends, then sets the VDD monitor's mode with fallback `(w,h,hz) -> (w,h,60) -> position-only`. The returned `ExtendGuard` restores the snapshot when dropped (disconnect, Mirror switch, failure) unless "auto-unload" is off.
@@ -110,7 +112,7 @@ $env:RUST_LOG = "debug"; .\windows\target\aarch64-pc-windows-msvc\release\ultra-
 Gradle dependencies are cached locally; `--no-daemon --offline` works without network access.
 
 ```powershell
-# Run JVM unit tests (32 tests: ProtocolAndFec, StylusMath, StreamResolution, ExtendErrorMapping, HostDisconnect, ConnectUiLogic) and build signed release APK
+# Run JVM unit tests (ProtocolAndFec, StylusMath, StreamResolution, ExtendErrorMapping, HostDisconnect, ConnectUiLogic, RemoteKeyboard) and build signed release APK
 Push-Location android
 .\gradlew.bat testDebugUnitTest assembleRelease --no-daemon --offline
 Pop-Location
@@ -154,6 +156,7 @@ Any change to wire structures, FEC math, or handshake JSON **must** be updated i
   - Ports: `DISCOVERY_PORT = 48789`, `DEFAULT_PORT = 48790`, `DISCOVERY_MAGIC = "ULTRADISPLAY_V1"`.
   - `UDTv1` (ADB TCP): 4-byte little-endian `u32` packet length prefix + exact `UDPv1` packet bytes.
   - Message types: `0x01` `VideoShard`, `0x02` `CursorPos`, `0x03` `CursorShape`, `0x04` `PenInput`, `0x05` `TouchInput`, `0x06` `FeedbackTelemetry`, `0x07` `ControlHandshake`, `0x08` `Ping`, `0x09` `Pong`, `0x0A` `RelativeInput`.
+  - `RelativeInput.kind`: `0` mouse, `1` key chord (mods + VK), `2` text (`KIND_TEXT` / `REL_KIND_TEXT`: one UTF-16 unit in `dx_or_vk`, injected with `KEYEVENTF_UNICODE`).
 - **Cauchy Reed-Solomon FEC Invariants (`ultra-proto/src/fec.rs` ↔ `ReedSolomonFec.kt`)**:
   - GF(2^8) primitive polynomial: `0x11D`.
   - Nominal shard payload: `MAX_SHARD_PAYLOAD = 1200` B. For frames exceeding `k = 220` shards, shard payload stretches up to `1400` B (below 1500 B Ethernet MTU).

@@ -26,6 +26,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardReturn
 import androidx.compose.material.icons.automirrored.rounded.Redo
 import androidx.compose.material.icons.automirrored.rounded.Undo
+import androidx.compose.material.icons.rounded.Analytics
+import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentCut
 import androidx.compose.material.icons.rounded.ContentPaste
@@ -34,13 +36,11 @@ import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.Keyboard
 import androidx.compose.material.icons.rounded.LinkOff
 import androidx.compose.material.icons.rounded.Mouse
-import androidx.compose.material.icons.rounded.NearMe
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SelectAll
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.TouchApp
-import androidx.compose.material.icons.rounded.Window
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -93,11 +93,13 @@ class AssistiveActions(
     val onDrag: (dx: Float, dy: Float) -> Unit,
     /** Finger let go of the button: snap it to the nearest side. */
     val onDragEnd: () -> Unit,
-    val onMenuOpenChanged: (Boolean) -> Unit,
+    val onMenuOpenChanged: (open: Boolean) -> Unit,
+    /** Opens the menu straight on the shortcuts page (from the toolbar). */
+    val onOpenShortcuts: () -> Unit,
     val onCycleTouchMode: () -> Unit,
     val onResetZoom: () -> Unit,
     val onToggleHud: () -> Unit,
-    val onToggleCursor: () -> Unit,
+    val onShowKeyboard: () -> Unit,
     val onRefreshImage: () -> Unit,
     /** Sends a key chord to the PC: modifier bits (UltraProtocol.MOD_*) plus a Windows VK (0 = modifiers only). */
     val onKeyChord: (mods: Int, vk: Int) -> Unit,
@@ -112,14 +114,17 @@ private enum class MenuPage { MAIN, KEYS }
 @Composable
 fun AssistiveMenu(ui: StreamUiState, actions: AssistiveActions) {
     UltraDisplayTheme(ThemeChoice.DARK) {
-        var page by remember { mutableStateOf(MenuPage.MAIN) }
+        // Opened from the toolbar's Shortcuts button: only the shortcuts page, and Back closes.
+        val keysOnly = ui.menuKeysOnly.value
+        var page by remember { mutableStateOf(if (keysOnly) MenuPage.KEYS else MenuPage.MAIN) }
         var confirmExit by remember { mutableStateOf(false) }
         val close = {
             page = MenuPage.MAIN
             actions.onMenuOpenChanged(false)
         }
+        val back = { if (keysOnly) close() else page = MenuPage.MAIN }
         BackHandler {
-            if (page == MenuPage.KEYS) page = MenuPage.MAIN else close()
+            if (page == MenuPage.KEYS) back() else close()
         }
 
         Box(
@@ -157,95 +162,106 @@ fun AssistiveMenu(ui: StreamUiState, actions: AssistiveActions) {
                     label = "menuPage"
                 ) { p ->
                     when (p) {
-                        MenuPage.MAIN -> MainPage(ui, actions, onKeys = { page = MenuPage.KEYS }, onExit = { confirmExit = true }, close = close)
-                        MenuPage.KEYS -> KeysPage(actions, onBack = { page = MenuPage.MAIN }, close = close)
+                        MenuPage.MAIN -> TileGrid(
+                            streamControls(
+                                ui, actions,
+                                onShortcuts = { page = MenuPage.KEYS },
+                                onDisconnect = { confirmExit = true },
+                                close = close
+                            )
+                        )
+                        MenuPage.KEYS -> TileGrid(shortcutTiles(actions, onBack = back, close = close))
                     }
                 }
             }
         }
 
         if (confirmExit) {
-            AlertDialog(
-                onDismissRequest = { confirmExit = false },
-                title = { Text("Disconnect?") },
-                text = { Text("This device will stop showing the PC screen.") },
-                confirmButton = {
-                    Button(
-                        onClick = {
-                            confirmExit = false
-                            actions.onExit()
-                        },
-                        colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
-                    ) { Text("Disconnect") }
-                },
-                dismissButton = { TextButton(onClick = { confirmExit = false }) { Text("Keep using") } }
+            DisconnectDialog(
+                onDismiss = { confirmExit = false },
+                onConfirm = {
+                    confirmExit = false
+                    actions.onExit()
+                }
             )
         }
     }
 }
 
 @Composable
-private fun MainPage(
+internal fun DisconnectDialog(onDismiss: () -> Unit, onConfirm: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Disconnect?") },
+        text = { Text("This device will stop showing the PC screen.") },
+        confirmButton = {
+            Button(
+                onClick = onConfirm,
+                colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error)
+            ) { Text("Disconnect") }
+        },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Keep using") } }
+    )
+}
+
+/**
+ * The main stream buttons, in menu order (3 per row). Shared by the floating button's menu and
+ * the side toolbar so both always offer the same things.
+ */
+internal fun streamControls(
     ui: StreamUiState,
     actions: AssistiveActions,
-    onKeys: () -> Unit,
-    onExit: () -> Unit,
+    onShortcuts: () -> Unit,
+    onDisconnect: () -> Unit,
     close: () -> Unit,
-) {
-    val mode = ui.touchMode.value
-    val (modeIcon, modeLabel) = when (mode) {
+): List<Tile> {
+    val (modeIcon, modeLabel) = when (ui.touchMode.value) {
         InputController.TouchInputMode.DIRECT -> Icons.Rounded.TouchApp to "Touch"
         InputController.TouchInputMode.TRACKPAD -> Icons.Rounded.Mouse to "Trackpad"
         InputController.TouchInputMode.LOCAL_ZOOM -> Icons.Rounded.ZoomIn to "Zoom"
     }
-    TileGrid(
-        listOf(
-            Tile(modeIcon, modeLabel, "Touch mode: $modeLabel. Tap to change.", highlighted = true) { actions.onCycleTouchMode() },
-            Tile(Icons.AutoMirrored.Rounded.Undo, "Undo", "Undo (Ctrl+Z)") { actions.onKeyChord(MOD_CTRL, Vk.Z) },
-            Tile(Icons.AutoMirrored.Rounded.Redo, "Redo", "Redo (Ctrl+Y)") { actions.onKeyChord(MOD_CTRL, Vk.Y) },
-            Tile(Icons.Rounded.Keyboard, "Keys", "Keyboard shortcuts") { onKeys() },
-            Tile(Icons.Rounded.Refresh, "Refresh", "Refresh the picture") { actions.onRefreshImage(); close() },
-            if (ui.zoomed.value) {
-                Tile(Icons.Rounded.FitScreen, "Fit", "Reset zoom") { actions.onResetZoom(); close() }
-            } else {
-                Tile(Icons.Rounded.NearMe, "Pointer", "Show the PC pointer", active = ui.cursorOn.value) { actions.onToggleCursor() }
-            },
-            Tile(Icons.Rounded.Speed, "Stats", "Connection stats", active = ui.showHud.value) { actions.onToggleHud() },
-            if (ui.zoomed.value) {
-                Tile(Icons.Rounded.NearMe, "Pointer", "Show the PC pointer", active = ui.cursorOn.value) { actions.onToggleCursor() }
-            } else {
-                Tile(Icons.Rounded.DesktopWindows, "Desktop", "Show the desktop (Win+D)") { actions.onKeyChord(MOD_WIN, Vk.D); close() }
-            },
-            Tile(Icons.Rounded.LinkOff, "Disconnect", "Disconnect", danger = true) { onExit() },
-        )
+    return listOf(
+        Tile(modeIcon, modeLabel, "Touch mode: $modeLabel. Tap to change.", highlighted = true) { actions.onCycleTouchMode() },
+        Tile(Icons.Rounded.Keyboard, "Keyboard", "Type on the PC with this device's keyboard") {
+            close()
+            actions.onShowKeyboard()
+        },
+        Tile(Icons.Rounded.Bolt, "Shortcuts", "Copy, paste, Task Manager and more") { onShortcuts() },
+        Tile(Icons.AutoMirrored.Rounded.Undo, "Undo", "Undo (Ctrl+Z)") { actions.onKeyChord(MOD_CTRL, Vk.Z) },
+        Tile(Icons.AutoMirrored.Rounded.Redo, "Redo", "Redo (Ctrl+Y)") { actions.onKeyChord(MOD_CTRL, Vk.Y) },
+        if (ui.zoomed.value) {
+            Tile(Icons.Rounded.FitScreen, "Fit", "Zoom back out") { actions.onResetZoom(); close() }
+        } else {
+            Tile(Icons.Rounded.DesktopWindows, "Desktop", "Show the desktop (Win+D)") { actions.onKeyChord(MOD_WIN, Vk.D); close() }
+        },
+        Tile(Icons.Rounded.Refresh, "Refresh", "Refresh the picture") { actions.onRefreshImage(); close() },
+        Tile(Icons.Rounded.Speed, "Stats", "Connection stats", active = ui.showHud.value) { actions.onToggleHud() },
+        Tile(Icons.Rounded.LinkOff, "Disconnect", "Disconnect", danger = true) { onDisconnect() },
     )
 }
 
-@Composable
-private fun KeysPage(actions: AssistiveActions, onBack: () -> Unit, close: () -> Unit) {
-    Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        TileGrid(
-            listOf(
-                Tile(Icons.Rounded.ContentCopy, "Copy", "Copy (Ctrl+C)") { actions.onKeyChord(MOD_CTRL, Vk.C) },
-                Tile(Icons.Rounded.ContentPaste, "Paste", "Paste (Ctrl+V)") { actions.onKeyChord(MOD_CTRL, Vk.V) },
-                Tile(Icons.Rounded.ContentCut, "Cut", "Cut (Ctrl+X)") { actions.onKeyChord(MOD_CTRL, Vk.X) },
-                Tile(Icons.Rounded.SelectAll, "Select all", "Select all (Ctrl+A)") { actions.onKeyChord(MOD_CTRL, Vk.A) },
-                Tile(null, "Esc", "Escape key", glyph = "Esc") { actions.onKeyChord(0, Vk.ESC) },
-                Tile(Icons.AutoMirrored.Rounded.KeyboardReturn, "Enter", "Enter key") { actions.onKeyChord(0, Vk.ENTER) },
-                Tile(Icons.Rounded.SwapHoriz, "Switch app", "Switch app (Alt+Tab)") { actions.onKeyChord(MOD_ALT, Vk.TAB) },
-                Tile(Icons.Rounded.Window, "Start", "Start menu (Windows key)") { actions.onKeyChord(MOD_WIN, 0); close() },
-                Tile(Icons.AutoMirrored.Rounded.ArrowBack, "Back", "Back to the menu") { onBack() },
-            )
-        )
-    }
-}
+private fun shortcutTiles(actions: AssistiveActions, onBack: () -> Unit, close: () -> Unit): List<Tile> = listOf(
+    Tile(Icons.Rounded.ContentCopy, "Copy", "Copy (Ctrl+C)") { actions.onKeyChord(MOD_CTRL, Vk.C) },
+    Tile(Icons.Rounded.ContentPaste, "Paste", "Paste (Ctrl+V)") { actions.onKeyChord(MOD_CTRL, Vk.V) },
+    Tile(Icons.Rounded.ContentCut, "Cut", "Cut (Ctrl+X)") { actions.onKeyChord(MOD_CTRL, Vk.X) },
+    Tile(Icons.Rounded.SelectAll, "Select all", "Select all (Ctrl+A)") { actions.onKeyChord(MOD_CTRL, Vk.A) },
+    Tile(null, "Esc", "Escape key", glyph = "Esc") { actions.onKeyChord(0, Vk.ESC) },
+    Tile(Icons.AutoMirrored.Rounded.KeyboardReturn, "Enter", "Enter key") { actions.onKeyChord(0, Vk.ENTER) },
+    Tile(Icons.Rounded.SwapHoriz, "Switch app", "Switch app (Alt+Tab)") { actions.onKeyChord(MOD_ALT, Vk.TAB) },
+    Tile(Icons.Rounded.Analytics, "Task Manager", "Open Task Manager (Ctrl+Shift+Esc)") {
+        actions.onKeyChord(MOD_CTRL or MOD_SHIFT, Vk.ESC)
+        close()
+    },
+    Tile(Icons.AutoMirrored.Rounded.ArrowBack, "Back", "Back") { onBack() },
+)
 
 // Mirrors UltraProtocol.MOD_* (kept local so this file has no protocol import in its UI code).
 private const val MOD_CTRL = 1 shl 0
+private const val MOD_SHIFT = 1 shl 1
 private const val MOD_ALT = 1 shl 2
 private const val MOD_WIN = 1 shl 3
 
-private class Tile(
+internal class Tile(
     val icon: ImageVector?,
     val label: String,
     val description: String,
@@ -282,7 +298,7 @@ private fun TileView(t: Tile) {
     Column(
         horizontalAlignment = Alignment.CenterHorizontally,
         modifier = Modifier
-            .width(88.dp)
+            .width(96.dp)
             .semantics(mergeDescendants = true) {
                 role = Role.Button
                 contentDescription = t.description

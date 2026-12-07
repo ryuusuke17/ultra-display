@@ -70,10 +70,13 @@ sealed interface OverlayState {
 class StreamUiState {
     val overlay = mutableStateOf<OverlayState>(OverlayState.None)
     val showHud = mutableStateOf(false)
-    val cursorOn = mutableStateOf(true)
     val zoomed = mutableStateOf(false)
     val touchMode = mutableStateOf(InputController.TouchInputMode.DIRECT)
     val menuOpen = mutableStateOf(false)
+    /** The menu was opened from the toolbar's Shortcuts button: show only the shortcuts page. */
+    val menuKeysOnly = mutableStateOf(false)
+    /** Toolbar style: the bar is tucked into a small tab at the edge. */
+    val toolbarTucked = mutableStateOf(false)
     /** One-time tip on the connecting card (e.g. Wi-Fi + 120 Hz). */
     val connectHint = mutableStateOf<String?>(null)
 }

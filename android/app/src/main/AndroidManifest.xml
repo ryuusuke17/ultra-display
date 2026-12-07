@@ -32,6 +32,7 @@
             android:exported="false"
             android:launchMode="singleTop"
             android:screenOrientation="sensorLandscape"
+            android:windowSoftInputMode="adjustNothing|stateHidden"
             android:theme="@style/Theme.UltraDisplay.Stream" />
     </application>
 </manifest>
