@@ -72,4 +72,14 @@ class StylusMathTest {
         val (zx, _) = StylusMath.mapViewToNormalized(1200f, 500f, 1600, 1000, 1920, 1080, zoom = 2f)
         assertTrue(zx in 40900..41000)
     }
+
+    @Test
+    fun fitInsideLetterboxesToStreamAspect() {
+        // 16:9 stream on a 16:10 tablet -> bars top/bottom, same rect mapViewToNormalized assumes.
+        assertEquals(2560 to 1440, StylusMath.fitInside(2560, 1600, 1920, 1080))
+        // Exact aspect fills the view.
+        assertEquals(2560 to 1600, StylusMath.fitInside(2560, 1600, 2560, 1600))
+        // Narrower stream -> bars left/right.
+        assertEquals(1200 to 1600, StylusMath.fitInside(2560, 1600, 1440, 1920))
+    }
 }

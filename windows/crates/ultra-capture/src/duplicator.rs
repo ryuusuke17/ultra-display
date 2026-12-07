@@ -62,7 +62,48 @@ impl DxgiDuplicator {
         }
     }
 
+    /// Right after a topology or mode change (Extend onto a dummy plug, resolution switch) DXGI
+    /// briefly refuses duplication with E_ACCESSDENIED / NOT_CURRENTLY_AVAILABLE / UNSUPPORTED;
+    /// retry for up to ~3 s before giving up.
     unsafe fn duplicate_output_for(
+        output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
+        d3d_device: &ID3D11Device,
+    ) -> anyhow::Result<IDXGIOutputDuplication> {
+        use windows::Win32::Foundation::E_ACCESSDENIED;
+        use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_NOT_CURRENTLY_AVAILABLE, DXGI_ERROR_UNSUPPORTED};
+        let deadline = Instant::now() + std::time::Duration::from_millis(3000);
+        let mut attempt = 0u32;
+        loop {
+            match Self::duplicate_output_once(output, d3d_device) {
+                Ok(dup) => {
+                    if attempt > 0 {
+                        info!(attempt, "DXGI duplication succeeded after retry");
+                    }
+                    return Ok(dup);
+                }
+                Err(e) => {
+                    let transient = e
+                        .downcast_ref::<windows::core::Error>()
+                        .map(|w| {
+                            let c = w.code();
+                            c == E_ACCESSDENIED
+                                || c == DXGI_ERROR_NOT_CURRENTLY_AVAILABLE
+                                || c == DXGI_ERROR_UNSUPPORTED
+                        })
+                        .unwrap_or(false);
+                    if !transient || Instant::now() >= deadline {
+                        return Err(e).context("IDXGIOutput1::DuplicateOutput failed");
+                    }
+                    attempt += 1;
+                    debug!(attempt, err = %e, "duplication not available yet; retrying");
+                    Self::bind_thread_to_input_desktop();
+                    std::thread::sleep(std::time::Duration::from_millis(150));
+                }
+            }
+        }
+    }
+
+    unsafe fn duplicate_output_once(
         output: &windows::Win32::Graphics::Dxgi::IDXGIOutput,
         d3d_device: &ID3D11Device,
     ) -> anyhow::Result<IDXGIOutputDuplication> {
@@ -80,9 +121,7 @@ impl DxgiDuplicator {
             }
         }
         let output1: IDXGIOutput1 = output.cast()?;
-        output1
-            .DuplicateOutput(d3d_device)
-            .context("IDXGIOutput1::DuplicateOutput failed")
+        Ok(output1.DuplicateOutput(d3d_device)?)
     }
 
     pub fn new(
@@ -143,9 +182,8 @@ impl DxgiDuplicator {
             let src_width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(2) as u32;
             let src_height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(2) as u32;
 
-            // Clamp output dimensions to even integers for NV12 hardware encoders.
-            let out_width = ((target_width.min(src_width).max(320)) & !1).max(2);
-            let out_height = ((target_height.min(src_height).max(240)) & !1).max(2);
+            // Scale down (never up) with the source aspect preserved; the client letterboxes.
+            let (out_width, out_height) = fit_output_size(src_width, src_height, target_width, target_height);
 
             let duplication = Self::duplicate_output_for(&output, &d3d_device)?;
 
@@ -331,6 +369,17 @@ impl DxgiDuplicator {
     }
 }
 
+/// Encoder output size for a `src` desktop streamed to a client that asked for `target`:
+/// the largest size with the source's aspect ratio that fits inside `target`, never larger than
+/// the source, rounded to even values for NV12 encoders.
+pub fn fit_output_size(src_w: u32, src_h: u32, target_w: u32, target_h: u32) -> (u32, u32) {
+    let (sw, sh) = (src_w.max(2) as f64, src_h.max(2) as f64);
+    let (tw, th) = (target_w.max(320) as f64, target_h.max(240) as f64);
+    let scale = (tw / sw).min(th / sh).min(1.0);
+    let even = |v: f64| ((v.round() as u32) & !1).max(2);
+    (even(sw * scale), even(sh * scale))
+}
+
 pub fn convert_dxgi_pointer_shape(
     shape_type: u32,
     width: u32,
@@ -402,6 +451,20 @@ pub fn convert_dxgi_pointer_shape(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_size_keeps_source_aspect() {
+        // 4K dummy to a 2560x1600 tablet: 16:9 kept, not squashed to 16:10.
+        assert_eq!(fit_output_size(3840, 2160, 2560, 1600), (2560, 1440));
+        // 2880x1620 laptop panel mirrored.
+        assert_eq!(fit_output_size(2880, 1620, 2560, 1600), (2560, 1440));
+        // Smaller source is never upscaled.
+        assert_eq!(fit_output_size(1920, 1080, 2560, 1600), (1920, 1080));
+        // Exact match.
+        assert_eq!(fit_output_size(2560, 1600, 2560, 1600), (2560, 1600));
+        // Odd sizes become even.
+        assert_eq!(fit_output_size(1366, 768, 1365, 767).0 % 2, 0);
+    }
 
     #[test]
     fn converts_monochrome_and_color_dxgi_shapes() {

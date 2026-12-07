@@ -14,7 +14,8 @@ pub use device::{
 };
 pub use display_config::{
     apply_monitor_mode, compute_extend_origin, detach_vdd_monitors, list_active_displays,
-    set_topology_extend, ActiveDisplay, ExtendPosition, ModeOutcome, TopologySnapshot,
+    list_available_external_targets, list_display_modes, pick_best_mode, set_topology_extend,
+    ActiveDisplay, ExtendPosition, ExternalTarget, ModeOutcome, TopologySnapshot,
 };
 pub use pipe_client::{
     pipe_available, send_vdd_pipe_command, vdd_ping, vdd_reload_driver, vdd_set_display_count,
@@ -40,6 +41,16 @@ pub struct VddStatus {
     pub active_virtual_monitors: usize,
     /// Other non-primary displays (physical monitors, dummy plugs, other virtual displays).
     pub secondary_physical_or_dummy_count: usize,
+    /// Connected physical monitors / dummy plugs, including ones in Duplicate or switched off
+    /// in the topology. Extend Mode can use any of them without a VDD.
+    pub external_available: Vec<String>,
+}
+
+impl VddStatus {
+    /// Extend Mode can work: the VDD runs, or a physical monitor / dummy plug is connected.
+    pub fn extend_available(&self) -> bool {
+        self.installed || !self.external_available.is_empty()
+    }
 }
 
 pub fn detect_vdd_status(monitors: &[MonitorInfo]) -> VddStatus {
@@ -62,6 +73,10 @@ pub fn detect_vdd_status(monitors: &[MonitorInfo]) -> VddStatus {
         pipe_active: dev.started && pipe_available(VDD_PIPE_PATH),
         active_virtual_monitors: active_virtual,
         secondary_physical_or_dummy_count: secondary,
+        external_available: list_available_external_targets()
+            .into_iter()
+            .map(|t| if t.friendly_name.is_empty() { "External display".into() } else { t.friendly_name })
+            .collect(),
     }
 }
 
@@ -320,7 +335,7 @@ pub fn prepare_extend_display(
     }
 
     if req.allow_external {
-        if let Some(prep) = find_external_display(&mut notes) {
+        if let Some(prep) = find_external_display(&req, w, h, hz, &mut notes)? {
             return Ok(ExtendPreparation { notes, guard, ..prep });
         }
     }
@@ -336,8 +351,69 @@ pub fn prepare_extend_display(
 }
 
 /// A physical monitor or dummy plug that is (or can be made) part of the extended desktop.
-/// Its mode is never changed; it is captured as-is.
-fn find_external_display(notes: &mut Vec<String>) -> Option<ExtendPreparation> {
+/// Its mode is switched to the one closest to the tablet's and it is placed at `req.position`;
+/// the caller's guard puts the original layout and mode back.
+fn find_external_display(
+    req: &ExtendRequest,
+    w: u32,
+    h: u32,
+    hz: u32,
+    notes: &mut Vec<String>,
+) -> Result<Option<ExtendPreparation>, ExtendError> {
+    if list_available_external_targets().is_empty() {
+        return Ok(None);
+    }
+    let mut topo_err = None;
+    let Some(found) = find_external_display_as_is(&mut topo_err) else {
+        return match topo_err {
+            Some(e) => Err(ExtendError::TopologyFailed(e)),
+            None => Ok(None),
+        };
+    };
+    let mut prep = found;
+
+    let modes = list_display_modes(&prep.target_name);
+    let current = prep
+        .monitors
+        .iter()
+        .find(|m| m.index == prep.target_monitor_index)
+        .map(|m| (m.width, m.height))
+        .unwrap_or((w, h));
+    let (mw, mh, mhz) = pick_best_mode(&modes, w, h, hz).unwrap_or((current.0, current.1, hz));
+    let primary = prep.monitors.iter().find(|m| m.primary).cloned();
+    if let Some(primary) = primary {
+        let (x, y) = compute_extend_origin(&primary, mw, mh, req.position);
+        match apply_monitor_mode(&prep.target_name, x, y, mw, mh, mhz) {
+            Ok(outcome) => {
+                prep.mode = Some(outcome);
+                if (mw, mh) != (w, h) {
+                    notes.push(format!(
+                        "{} has no {w}x{h} mode; using {mw}x{mh}@{mhz}",
+                        prep.target_name
+                    ));
+                } else if outcome != ModeOutcome::Exact {
+                    notes.push(format!("{mw}x{mh}@{mhz} was not accepted; using a fallback mode"));
+                }
+            }
+            Err(e) => notes.push(format!("Could not change {}'s mode: {e}", prep.target_name)),
+        }
+        if let Some(mons) = wait_for_dxgi_output(&prep.target_name, Duration::from_millis(1500)) {
+            if let Some(t) = mons.iter().find(|m| m.name.eq_ignore_ascii_case(&prep.target_name)) {
+                prep.target_monitor_index = t.index;
+            }
+            prep.monitors = mons;
+        }
+    }
+    if let Some(t) = prep.monitors.iter().find(|m| m.index == prep.target_monitor_index) {
+        notes.push(format!(
+            "No virtual display driver; extending onto existing display {} ({}x{})",
+            t.name, t.width, t.height
+        ));
+    }
+    Ok(Some(prep))
+}
+
+fn find_external_display_as_is(topo_err: &mut Option<String>) -> Option<ExtendPreparation> {
     let pick = |displays: &[ActiveDisplay], mons: &[MonitorInfo]| -> Option<MonitorInfo> {
         displays
             .iter()
@@ -354,19 +430,26 @@ fn find_external_display(notes: &mut Vec<String>) -> Option<ExtendPreparation> {
     let mut monitors = mons;
     if found.is_none() {
         // A dummy plug in Duplicate / second-screen-only shows up once the desktop is extended.
-        if set_topology_extend().is_err() {
+        if let Err(e) = set_topology_extend() {
+            *topo_err = Some(e.to_string());
             return None;
         }
-        std::thread::sleep(Duration::from_millis(400));
-        monitors = ultra_capture::enumerate_monitors().ok()?;
-        found = pick(&list_active_displays(), &monitors);
+        // DXGI lags the topology change a little; poll instead of a fixed sleep.
+        let deadline = Instant::now() + Duration::from_millis(2000);
+        loop {
+            std::thread::sleep(Duration::from_millis(150));
+            monitors = ultra_capture::enumerate_monitors().ok()?;
+            found = pick(&list_active_displays(), &monitors);
+            if found.is_some() || Instant::now() >= deadline {
+                break;
+            }
+        }
+        if found.is_none() {
+            *topo_err = Some("the external display did not join the extended desktop".into());
+        }
     }
     let target = found?;
-    notes.push(format!(
-        "No virtual display driver; extending onto existing display {} ({}x{})",
-        target.name, target.width, target.height
-    ));
-    info!(name = %target.name, "extend target: existing external display");
+    info!(name = %target.name, w = target.width, h = target.height, "extend target: existing external display");
     Some(ExtendPreparation {
         target_monitor_index: target.index,
         target_name: target.name.clone(),
@@ -400,6 +483,10 @@ mod tests {
         let mons = ultra_capture::enumerate_monitors().unwrap_or_default();
         println!("monitors: {mons:#?}");
         println!("active displays: {:#?}", list_active_displays());
+        println!("external targets: {:#?}", list_available_external_targets());
+        if let Some(d) = list_active_displays().iter().find(|d| !d.internal && !d.is_vdd) {
+            println!("modes of {}: {:?}", d.gdi_name, list_display_modes(&d.gdi_name));
+        }
         println!("vdd device: {:?}", find_vdd_device());
         println!("status: {:#?}", detect_vdd_status(&mons));
     }

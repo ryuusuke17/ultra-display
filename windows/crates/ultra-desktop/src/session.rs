@@ -2,7 +2,7 @@ use anyhow::Context;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
-use tracing::{error, info, warn};
+use tracing::{debug, error, info, warn};
 use ultra_capture::duplicator::DxgiDuplicator;
 use ultra_capture::{enumerate_monitors, CaptureEvent, MonitorInfo};
 use ultra_encode::{create_best_encoder, CodecKind, EncoderConfig, VideoEncoder};
@@ -102,7 +102,9 @@ pub fn start_engine() -> EngineHandle {
     let stop = Arc::new(AtomicBool::new(false));
     let adb_present = Arc::new(AtomicBool::new(false));
     let vdd_installed = Arc::new(AtomicBool::new(initial_vdd.installed));
-    let vdd_blocked = Arc::new(AtomicBool::new(initial_vdd.blocked_by_policy));
+    let vdd_blocked = Arc::new(AtomicBool::new(
+        initial_vdd.blocked_by_policy && !initial_vdd.extend_available(),
+    ));
     let encrypted = Arc::new(AtomicBool::new(false));
     let disc_mons_arc = Arc::new(RwLock::new(disc_mons));
     let active_port = Arc::new(AtomicU16::new(DEFAULT_PORT));
@@ -302,6 +304,17 @@ fn stream_ack(
     }
 }
 
+/// True if `b` asks for the same stream as the running session's handshake `a`.
+fn same_stream_request(a: &ControlHandshake, b: &ControlHandshake) -> bool {
+    a.mode.eq_ignore_ascii_case(&b.mode)
+        && a.width == b.width
+        && a.height == b.height
+        && a.fps == b.fps
+        && a.monitor_index == b.monitor_index
+        && a.extend_position.eq_ignore_ascii_case(&b.extend_position)
+        && a.codecs == b.codecs
+}
+
 /// Ends Extend Mode: restores the saved desktop layout, or keeps the extended layout
 /// when the user turned auto-unload off. Always call after the capture pipeline is dropped.
 fn finish_extend(guard: &mut Option<ExtendGuard>, auto_unload: bool, status: &Arc<RwLock<String>>) {
@@ -384,6 +397,7 @@ fn run_session_loop(
     let mut active_hs: Option<(ClientTarget, ControlHandshake)> = None;
     let mut wlan_guard: Option<WlanMediaStreamingGuard> = None;
     let mut extend_guard: Option<ExtendGuard> = None;
+    let mut last_ack: Option<ControlHandshake> = None;
     let mut active_monitor_name: Option<String> = None;
     let mut active_extend = false;
     let mut capture_errors = 0u32;
@@ -442,7 +456,8 @@ fn run_session_loop(
             if let Ok(mons) = enumerate_monitors() {
                 let vdd = detect_vdd_status(&mons);
                 vdd_installed_arc.store(vdd.installed, Ordering::Relaxed);
-                vdd_blocked_arc.store(vdd.blocked_by_policy, Ordering::Relaxed);
+                // Beacon "blocked" means Extend can't work at all; a dummy plug makes it work.
+                vdd_blocked_arc.store(vdd.blocked_by_policy && !vdd.extend_available(), Ordering::Relaxed);
                 // Keep pen/touch aligned if the captured monitor moved or changed size.
                 if let (Some(pipe), Some(name)) = (&mut pipeline, &active_monitor_name) {
                     if let Some(m) = mons.iter().find(|m| m.name.eq_ignore_ascii_case(name)) {
@@ -477,9 +492,33 @@ fn run_session_loop(
             last_refresh = Instant::now();
         }
 
-        while let Some(ev) = server.try_recv_event() {
+        // The client re-sends its handshake every 600 ms until acked. While a slow setup
+        // (topology change) blocks this loop, those pile up; only the newest per peer matters.
+        let mut events: Vec<InboundEvent> = std::iter::from_fn(|| server.try_recv_event()).collect();
+        let mut seen_hs: Vec<ClientTarget> = Vec::new();
+        for i in (0..events.len()).rev() {
+            if let InboundEvent::ClientHandshake { peer, .. } = &events[i] {
+                if seen_hs.contains(peer) {
+                    events.remove(i);
+                } else {
+                    seen_hs.push(peer.clone());
+                }
+            }
+        }
+        for ev in events {
             match ev {
                 InboundEvent::ClientHandshake { peer, handshake } => {
+                    // A repeat of the handshake that started the running session (its ack was
+                    // still in flight): answer again instead of tearing everything down.
+                    if let (Some((active_peer, active)), Some(_), Some(ack)) =
+                        (&active_hs, &pipeline, &last_ack)
+                    {
+                        if *active_peer == peer && same_stream_request(active, &handshake) {
+                            debug!(device = %handshake.device_name, "duplicate handshake; re-sending ack");
+                            server.send_handshake_ack(&peer, ack);
+                            continue;
+                        }
+                    }
                     info!(device = %handshake.device_name, mode = %handshake.mode, w = handshake.width, h = handshake.height, fps = handshake.fps, "client handshake");
                     let cfg = settings_arc.read().map(|g| g.clone()).unwrap_or_default();
                     let pin = pairing_pin_arc.read().map(|g| g.clone()).unwrap_or_default();
@@ -635,6 +674,7 @@ fn run_session_loop(
                                 extend_pos,
                             );
                             server.send_handshake_ack(&peer, &ack);
+                            last_ack = Some(ack);
                             if cfg.hardware_cursor {
                                 if let Some(shape) = pipe.duplicator.latest_cursor_shape() {
                                     let pkt = CursorShape {

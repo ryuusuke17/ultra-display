@@ -8,7 +8,7 @@ use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
-    QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
+    QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
     SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
 use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, POINTL};
@@ -94,9 +94,15 @@ pub fn is_vdd_target(edid_mfg: u16, friendly_name: &str, device_path: &str) -> b
 }
 
 fn query_active_config() -> anyhow::Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+    query_config(QDC_ONLY_ACTIVE_PATHS)
+}
+
+fn query_config(
+    flags: windows::Win32::Devices::Display::QUERY_DISPLAY_CONFIG_FLAGS,
+) -> anyhow::Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
     for _ in 0..4 {
         let (mut n_paths, mut n_modes) = (0u32, 0u32);
-        let rc = unsafe { GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut n_paths, &mut n_modes) };
+        let rc = unsafe { GetDisplayConfigBufferSizes(flags, &mut n_paths, &mut n_modes) };
         if rc != ERROR_SUCCESS {
             anyhow::bail!("GetDisplayConfigBufferSizes failed: {}", rc.0);
         }
@@ -104,7 +110,7 @@ fn query_active_config() -> anyhow::Result<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DI
         let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); n_modes as usize];
         let rc = unsafe {
             QueryDisplayConfig(
-                QDC_ONLY_ACTIVE_PATHS,
+                flags,
                 &mut n_paths,
                 paths.as_mut_ptr(),
                 &mut n_modes,
@@ -171,6 +177,152 @@ pub fn list_active_displays() -> Vec<ActiveDisplay> {
             Vec::new()
         }
     }
+}
+
+/// A physical monitor or dummy plug that is connected, whether or not it is on the desktop
+/// (it may be in Duplicate or "PC screen only").
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExternalTarget {
+    pub friendly_name: String,
+    pub device_path: String,
+    /// It already has its own desktop area (not duplicated, not off).
+    pub extended: bool,
+}
+
+/// Connected external (non-internal, non-indirect, non-VDD) display targets.
+pub fn list_available_external_targets() -> Vec<ExternalTarget> {
+    let Ok((paths, _)) = query_config(QDC_ALL_PATHS) else {
+        return Vec::new();
+    };
+    let active = list_active_displays();
+    let mut seen: Vec<(i32, u32, u32)> = Vec::new();
+    let mut out = Vec::new();
+    for p in &paths {
+        let t = &p.targetInfo;
+        if !t.targetAvailable.as_bool()
+            || t.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL
+            || t.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED
+            || t.outputTechnology == DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL
+        {
+            continue;
+        }
+        let key = (t.adapterId.HighPart, t.adapterId.LowPart, t.id);
+        if seen.contains(&key) {
+            continue;
+        }
+        let Some((friendly_name, device_path, edid_mfg)) = describe_target(p) else {
+            continue;
+        };
+        if is_vdd_target(edid_mfg, &friendly_name, &device_path) {
+            continue;
+        }
+        seen.push(key);
+        // Extended = active and not sharing its GDI source with another active display.
+        let extended = active
+            .iter()
+            .find(|d| d.device_path.eq_ignore_ascii_case(&device_path))
+            .map(|d| active.iter().filter(|o| o.gdi_name == d.gdi_name).count() == 1)
+            .unwrap_or(false);
+        out.push(ExternalTarget { friendly_name, device_path, extended });
+    }
+    out
+}
+
+fn describe_target(path: &DISPLAYCONFIG_PATH_INFO) -> Option<(String, String, u16)> {
+    unsafe {
+        let mut target = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+        target.header.r#type = DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME;
+        target.header.size = std::mem::size_of::<DISPLAYCONFIG_TARGET_DEVICE_NAME>() as u32;
+        target.header.adapterId = path.targetInfo.adapterId;
+        target.header.id = path.targetInfo.id;
+        if DisplayConfigGetDeviceInfo(&mut target.header) != 0 {
+            return None;
+        }
+        Some((
+            utf16_slice_to_string(&target.monitorFriendlyDeviceName),
+            utf16_slice_to_string(&target.monitorDevicePath),
+            target.edidManufactureId,
+        ))
+    }
+}
+
+/// Every mode the display at `device_name` (an active GDI source) reports: `(w, h, hz)`.
+pub fn list_display_modes(device_name: &str) -> Vec<(u32, u32, u32)> {
+    let wide_name: Vec<u16> = device_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut out = Vec::new();
+    let mut i = 0u32;
+    loop {
+        let mut dm = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        let ok = unsafe {
+            EnumDisplaySettingsW(
+                PCWSTR(wide_name.as_ptr()),
+                windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(i),
+                &mut dm,
+            )
+        };
+        if !ok.as_bool() || i > 4096 {
+            break;
+        }
+        let m = (dm.dmPelsWidth, dm.dmPelsHeight, dm.dmDisplayFrequency);
+        if !out.contains(&m) {
+            out.push(m);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Picks the mode that best fits a `w x h @ hz` tablet (landscape or portrait):
+/// exact size first; then, among sizes with at least half the tablet's pixels, the same aspect
+/// ratio, else the closest aspect (largest area not above the tablet's, else the smallest above);
+/// within a size the highest refresh <= `hz`.
+pub fn pick_best_mode(modes: &[(u32, u32, u32)], w: u32, h: u32, hz: u32) -> Option<(u32, u32, u32)> {
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let want_aspect = w as f64 / h as f64;
+    let want_area = w as u64 * h as u64;
+    let hz_cap = hz.max(30);
+    // Only sizes with the same orientation as the request.
+    let sizes: Vec<(u32, u32)> = {
+        let mut s: Vec<(u32, u32)> = modes
+            .iter()
+            .filter(|m| m.0 >= 640 && m.1 >= 360 && (m.0 >= m.1) == (w >= h))
+            .map(|m| (m.0, m.1))
+            .collect();
+        s.sort();
+        s.dedup();
+        s
+    };
+    let size_key = |&(mw, mh): &(u32, u32)| {
+        let aspect_err = ((mw as f64 / mh as f64) - want_aspect).abs();
+        let area = mw as u64 * mh as u64;
+        let exact = mw == w && mh == h;
+        let same_aspect = aspect_err < 0.01;
+        // Under half the tablet's pixels looks soft; only a last resort.
+        let too_small = area * 2 < want_area;
+        // Lower is better.
+        (
+            !exact,
+            too_small,
+            !same_aspect,
+            if same_aspect { 0 } else { (aspect_err * 1000.0) as u64 },
+            area > want_area,
+            if area > want_area { area - want_area } else { want_area - area },
+        )
+    };
+    let (bw, bh) = *sizes.iter().min_by_key(|s| size_key(s))?;
+    let refresh = modes
+        .iter()
+        .filter(|m| m.0 == bw && m.1 == bh)
+        .map(|m| m.2)
+        .filter(|&r| r > 1 && r <= hz_cap)
+        .max()
+        .or_else(|| modes.iter().filter(|m| m.0 == bw && m.1 == bh).map(|m| m.2).min())?;
+    Some((bw, bh, refresh))
 }
 
 pub fn set_topology_extend() -> anyhow::Result<()> {
@@ -346,6 +498,38 @@ mod tests {
         assert_eq!(compute_extend_origin(&primary, 1920, 1200, ExtendPosition::Left), (-1920, 0));
         assert_eq!(compute_extend_origin(&primary, 1920, 1200, ExtendPosition::Above), (0, -1200));
         assert_eq!(compute_extend_origin(&primary, 1920, 1200, ExtendPosition::Below), (0, 1440));
+    }
+
+    #[test]
+    fn picks_best_dummy_mode_for_tablet() {
+        let modes = vec![
+            (3840, 2160, 60),
+            (3840, 2160, 30),
+            (2560, 1600, 60),
+            (2560, 1600, 120),
+            (2560, 1440, 144),
+            (1920, 1200, 60),
+            (1920, 1080, 120),
+            (1080, 1920, 60),
+        ];
+        // Exact size, refresh capped at the request.
+        assert_eq!(pick_best_mode(&modes, 2560, 1600, 120), Some((2560, 1600, 120)));
+        assert_eq!(pick_best_mode(&modes, 2560, 1600, 90), Some((2560, 1600, 60)));
+        // Same aspect (16:10) preferred over closer-area 16:9.
+        assert_eq!(pick_best_mode(&modes, 2880, 1800, 60), Some((2560, 1600, 60)));
+        // No 16:10 at all: closest aspect.
+        let wide = vec![(3840, 2160, 60), (1920, 1080, 60)];
+        assert_eq!(pick_best_mode(&wide, 2560, 1600, 120), Some((1920, 1080, 60)));
+        // Portrait request only matches portrait modes.
+        assert_eq!(pick_best_mode(&modes, 1200, 1920, 60), Some((1080, 1920, 60)));
+        assert_eq!(pick_best_mode(&[], 2560, 1600, 60), None);
+        // HDP-V105 4K dummy: its only 16:10 mode (1440x900) is too small; 1080p@120 wins.
+        let dummy = vec![
+            (3840, 2160, 60), (3840, 2160, 30), (4096, 2160, 60), (1920, 1080, 60),
+            (1920, 1080, 120), (1440, 900, 60), (1280, 720, 60), (1400, 1050, 60),
+        ];
+        assert_eq!(pick_best_mode(&dummy, 2560, 1600, 120), Some((1920, 1080, 120)));
+        assert_eq!(pick_best_mode(&dummy, 1440, 900, 60), Some((1440, 900, 60)));
     }
 
     #[test]

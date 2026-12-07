@@ -287,7 +287,15 @@ impl eframe::App for UltraApp {
                         ui.label(egui::RichText::new(extend_status).small());
                     }
 
-                    if vdd.blocked_by_policy {
+                    if vdd.blocked_by_policy && !vdd.external_available.is_empty() {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(140, 220, 140),
+                            format!(
+                                "Windows blocks the Virtual Display Driver on this ARM64 + Secure Boot PC, but Extend Mode will use {} (resized to the tablet's resolution while connected).",
+                                vdd.external_available.join(", ")
+                            ),
+                        );
+                    } else if vdd.blocked_by_policy {
                         // Installing cannot succeed here: don't offer a button that is certain to fail.
                         ui.colored_label(
                             egui::Color32::from_rgb(255, 204, 102),

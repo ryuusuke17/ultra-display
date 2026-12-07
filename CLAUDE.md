@@ -69,7 +69,9 @@ dist/                          # Packaged release artifacts (zips + APK)
    - UIPI (`ERROR_ACCESS_DENIED`) is detected and surfaced in the Windows host UI.
 6. **Display Topology & Extend Mode (`ultra-vdd`, `session.rs`)**:
    - `ultra-vdd/src/lib.rs::prepare_extend_display` snapshots the active topology (`TopologySnapshot`, `QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS)`), adds the tablet's mode to `vdd_settings.xml` (path from registry `VDDPATH`) and sends `RELOAD_DRIVER` if it changed, attaches/extends, then sets the VDD monitor's mode with fallback `(w,h,hz) -> (w,h,60) -> position-only`. The returned `ExtendGuard` restores the snapshot when dropped (disconnect, Mirror switch, failure) unless "auto-unload" is off.
-   - The VDD monitor is identified exactly via DisplayConfig target info (EDID `MTT`/`0x1337`, "VDD by MTT", path `MTT1337`) and matched to DXGI by GDI name; physical monitors and other indirect displays (spacedesk, GlideX) are never resized. Without a usable VDD, an existing non-indirect secondary display (dummy plug) is captured as-is.
+   - The VDD monitor is identified exactly via DisplayConfig target info (EDID `MTT`/`0x1337`, "VDD by MTT", path `MTT1337`) and matched to DXGI by GDI name; other indirect displays (spacedesk, GlideX) are never touched. Without a usable VDD, a connected non-indirect external display (dummy plug / physical monitor, found via `list_available_external_targets` = `QDC_ALL_PATHS` + `targetAvailable`, so Duplicate / "PC screen only" count too) is extended onto, switched to the mode `pick_best_mode` chooses for the tablet (exact size, else ≥ half the tablet's pixels with the closest aspect, refresh ≤ requested) and placed at `extend_position`; the `ExtendGuard` snapshot restores layout and mode on disconnect.
+   - Beacon `vdd_blocked` means "Extend cannot work" (`blocked_by_policy && !extend_available()`), so a dummy plug clears the tablet's "Extend blocked" warning.
+   - Repeated client handshakes (the client re-sends every 600 ms until acked) are coalesced per peer each loop tick, and a handshake identical to the running session's (`same_stream_request`) only re-sends the last ack. Never rebuild the pipeline for a duplicate.
    - Extend failures reach the client as `ControlHandshake.error = "<CODE>: <detail>"` with `EXTEND_DRIVER_BLOCKED` / `EXTEND_NO_DRIVER` / `EXTEND_NOT_ATTACHED` / `EXTEND_TOPOLOGY_FAILED` (legacy `EXTEND_NO_VDD` is no longer sent). The client's handshake `mode` wins over the host GUI default.
    - `StreamActivity.kt` displays an in-screen **"Switch to Mirror Mode"** recovery card if the host reports an Extend Mode error in `ControlHandshake.error`.
 
@@ -90,7 +92,7 @@ cargo build --manifest-path "windows/Cargo.toml" --release --target aarch64-pc-w
 # Build x64 release
 cargo build --manifest-path "windows/Cargo.toml" --release --target x86_64-pc-windows-msvc
 
-# Run all Rust workspace unit tests (37 tests across 6 crates; uses loopback UDP & DXGI probe)
+# Run all Rust workspace unit tests (39 tests across 6 crates; uses loopback UDP & DXGI probe)
 # Read-only probe of this PC's VDD / display state:
 #   cargo test --manifest-path "windows/Cargo.toml" -p ultra-vdd -- --ignored --nocapture
 cargo test --manifest-path "windows/Cargo.toml" --workspace
@@ -104,7 +106,7 @@ $env:RUST_LOG = "debug"; .\windows\target\aarch64-pc-windows-msvc\release\ultra-
 Gradle dependencies are cached locally; `--no-daemon --offline` works without network access.
 
 ```powershell
-# Run JVM unit tests (14 tests: ProtocolAndFecTest + StylusMathTest) and build signed release APK
+# Run JVM unit tests (15 tests: ProtocolAndFecTest + StylusMathTest) and build signed release APK
 Push-Location android
 .\gradlew.bat testDebugUnitTest assembleRelease --no-daemon --offline
 Pop-Location
@@ -167,6 +169,9 @@ Any change to wire structures, FEC math, or handshake JSON **must** be updated i
   - **Media-type ordering**: Output and input `IMFMediaType` (including `1:1` `MF_MT_PIXEL_ASPECT_RATIO`) **must** be configured before setting `ICodecAPI` properties, or Qualcomm's hardware MFT rejects calls with `E_INVALIDARG`.
   - **Async output draining**: Always drain *all* queued `METransformHaveOutput` events into `Vec<EncodedPacket>` per tick; storing only the latest `Option<EncodedPacket>` drops P-frames during 120 Hz bursts and causes artifacts.
   - **Keep `GradualIntraRefresh` and `LTRBufferControl` disabled**: On Adreno hardware MFTs these break `CODECAPI_AVEncVideoForceKeyFrame` and corrupt DPB state. Stick to clean IPPP + 2s GOP + `pending_idr` + 200 KB VBV cap.
+- **DXGI duplication after mode/topology changes (`duplicator.rs`)**:
+  - `DuplicateOutput(1)` returns `E_ACCESSDENIED` / `NOT_CURRENTLY_AVAILABLE` / `UNSUPPORTED` for ~1 s after a display mode change (seen on Adreno X1-85 extending onto a dummy plug). `duplicate_output_for` retries those for up to 3 s; keep it.
+  - The encoder output size is `fit_output_size`: aspect-preserving, never upscaled. The client letterboxes (`StreamActivity.fitViewportToStream` + `StylusMath.fitInside`, the same fit `mapViewToNormalized` assumes). Never scale each axis on its own.
 - **D3D11 GPU Ring Synchronization (`vproc.rs`)**:
   - Keep `NV12_RING_SIZE = 8` and explicit `ID3D11DeviceContext::Flush()` after `VideoProcessorBlt` so asynchronous hardware encoding never reads a texture being overwritten by capture.
 - **Java `DatagramPacket` Length Truncation (`StreamClient.kt`, `DiscoveryClient.kt`)**:
@@ -192,5 +197,5 @@ Any change to wire structures, FEC math, or handshake JSON **must** be updated i
 
 ## Known Issues & Open Items
 
-- **Extend Mode on ARM64 + Secure Boot**: needs a Microsoft-signed IddCx driver (own fork of the MIT VirtualDrivers driver, attestation-signed through Partner Center with an EV certificate). Until then those PCs get `EXTEND_DRIVER_BLOCKED` unless a physical monitor/dummy plug is attached. The Extend success path with MttVDD has only been unit-tested; verify it end to end on an x64 PC.
+- **Extend Mode on ARM64 + Secure Boot**: needs a Microsoft-signed IddCx driver (own fork of the MIT VirtualDrivers driver, attestation-signed through Partner Center with an EV certificate). Until then those PCs get `EXTEND_DRIVER_BLOCKED` unless a physical monitor/dummy plug is attached. Dummy-plug Extend is verified end to end on Snapdragon X (Adreno X1-85) + Xiaomi Pad (2560x1600) over USB ADB with an HDP-V105 4K HDMI dummy: it has no 16:10 mode above 1440x900, so it runs 1920x1080@120, letterboxed. Pen/touch placement inside the letterbox is unit-tested but not yet checked with a physical pen. The Extend success path with MttVDD has only been unit-tested; verify it end to end on an x64 PC.
 - **Protocol Doc Drift (`docs/protocol.md`)**: Update the `K (1..=128)` shard cap (`k <= 220` FEC / `k <= 1024` uncoded) and legacy PIN/encryption notes when next revising docs.

@@ -86,4 +86,15 @@ object StylusMath {
         return (u * 65535f).roundToInt().coerceIn(0, 65535) to
             (v * 65535f).roundToInt().coerceIn(0, 65535)
     }
+
+    /** Largest `streamW:streamH` rectangle that fits in `viewW x viewH` (same fit as above). */
+    fun fitInside(viewW: Int, viewH: Int, streamW: Int, streamH: Int): Pair<Int, Int> {
+        if (viewW <= 0 || viewH <= 0 || streamW <= 0 || streamH <= 0) return viewW to viewH
+        val streamAspect = streamW.toFloat() / streamH.toFloat()
+        return if (streamAspect > viewW.toFloat() / viewH.toFloat()) {
+            viewW to (viewW / streamAspect).roundToInt().coerceIn(1, viewH)
+        } else {
+            (viewH * streamAspect).roundToInt().coerceIn(1, viewW) to viewH
+        }
+    }
 }

@@ -144,9 +144,13 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             viewportContainer,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER
             )
         )
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+            if (r - l != orr - ol || b - t != ob - ot) root.post { fitViewportToStream() }
+        }
         root.addView(
             hudView,
             FrameLayout.LayoutParams(
@@ -407,6 +411,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                     inputController.streamWidth = ack.width
                     inputController.streamHeight = ack.height
                     restartDecoder(holder.surface, ack.width, ack.height, isHevc)
+                    fitViewportToStream()
                 }
             },
             onFrame = { frame ->
@@ -490,6 +495,24 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                 client?.requestIdr()
             }
         ).apply { start() }
+    }
+
+    /**
+     * Letterboxes the video (and cursor overlay) to the stream's aspect ratio, centred, so the
+     * picture is never stretched and matches the letterbox math in [StylusMath.viewToNormalized].
+     */
+    private fun fitViewportToStream() {
+        val parent = viewportContainer.parent as? View ?: return
+        val pw = parent.width
+        val ph = parent.height
+        if (pw <= 0 || ph <= 0 || streamWidth <= 0 || streamHeight <= 0) return
+        val (w, h) = StylusMath.fitInside(pw, ph, streamWidth, streamHeight)
+        val lp = viewportContainer.layoutParams as FrameLayout.LayoutParams
+        if (lp.width == w && lp.height == h) return
+        lp.width = w
+        lp.height = h
+        lp.gravity = Gravity.CENTER
+        viewportContainer.layoutParams = lp
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) {}
