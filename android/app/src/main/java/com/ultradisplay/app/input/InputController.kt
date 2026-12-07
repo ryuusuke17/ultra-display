@@ -105,13 +105,17 @@ class InputController(
         return toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER
     }
 
+    /** Some touch panels report fingers as TOOL_TYPE_UNKNOWN; treat those as fingers too. */
+    private fun isFingerTool(toolType: Int): Boolean {
+        return toolType == MotionEvent.TOOL_TYPE_FINGER || toolType == MotionEvent.TOOL_TYPE_UNKNOWN
+    }
+
     private fun isPalmRejected(): Boolean {
         return when (palmRejection) {
             PalmRejectionMode.OFF -> false
             PalmRejectionMode.STYLUS_ONLY -> true
-            PalmRejectionMode.SMART -> {
-                stylusInRange || (SystemClock.uptimeMillis() - lastStylusActivityMs) < 150L
-            }
+            PalmRejectionMode.SMART ->
+                StylusMath.smartRejectsFinger(stylusInRange, SystemClock.uptimeMillis(), lastStylusActivityMs)
         }
     }
 
@@ -202,7 +206,8 @@ class InputController(
                 baseFlags or UltraProtocol.PEN_FLAG_INRANGE or UltraProtocol.PEN_FLAG_INCONTACT
             }
             MotionEvent.ACTION_UP -> {
-                stylusInRange = true
+                // Lifted: hover events (if the pen supports them) set this again while it stays near.
+                stylusInRange = false
                 baseFlags or UltraProtocol.PEN_FLAG_INRANGE or UltraProtocol.PEN_FLAG_UP
             }
             MotionEvent.ACTION_CANCEL -> {
@@ -281,7 +286,7 @@ class InputController(
         val actionIdx = event.actionIndex
         val list = ArrayList<UltraProtocol.TouchContact>(minOf(event.pointerCount, 10))
         for (i in 0 until minOf(event.pointerCount, 10)) {
-            if (event.getToolType(i) != MotionEvent.TOOL_TYPE_FINGER) continue
+            if (!isFingerTool(event.getToolType(i))) continue
             val state = when {
                 action == MotionEvent.ACTION_CANCEL -> UltraProtocol.TOUCH_STATE_CANCEL
                 (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_POINTER_DOWN) && i == actionIdx ->

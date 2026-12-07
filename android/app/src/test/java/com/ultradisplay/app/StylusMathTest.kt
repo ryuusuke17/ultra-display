@@ -2,6 +2,7 @@ package com.ultradisplay.app
 
 import com.ultradisplay.app.input.StylusMath
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.PI
@@ -81,5 +82,18 @@ class StylusMathTest {
         assertEquals(2560 to 1600, StylusMath.fitInside(2560, 1600, 2560, 1600))
         // Narrower stream -> bars left/right.
         assertEquals(1200 to 1600, StylusMath.fitInside(2560, 1600, 1440, 1920))
+    }
+
+    @Test
+    fun smartPalmRejectionLetsFingersThroughAfterPenLifts() {
+        // Never used the pen: fingers always pass.
+        assertFalse(StylusMath.smartRejectsFinger(penInRange = false, nowMs = 10_000, lastPenEventMs = 0))
+        // Pen just lifted (out of range): blocked briefly, then fingers pass.
+        assertTrue(StylusMath.smartRejectsFinger(penInRange = false, nowMs = 1_100, lastPenEventMs = 1_000))
+        assertFalse(StylusMath.smartRejectsFinger(penInRange = false, nowMs = 1_200, lastPenEventMs = 1_000))
+        // Pen hovering: fingers blocked.
+        assertTrue(StylusMath.smartRejectsFinger(penInRange = true, nowMs = 1_400, lastPenEventMs = 1_000))
+        // Hover exit never arrived: the stale "in range" expires.
+        assertFalse(StylusMath.smartRejectsFinger(penInRange = true, nowMs = 1_600, lastPenEventMs = 1_000))
     }
 }

@@ -10,7 +10,7 @@ use pen::SyntheticPenDevice;
 use state_machine::{PenStateMachine, TouchStateMachine};
 use std::time::{Duration, Instant};
 use touch::SyntheticTouchDevice;
-use tracing::warn;
+use tracing::{debug, warn};
 use ultra_proto::packet::{PenInput, RelativeInput, TouchInput};
 use windows::Win32::UI::HiDpi::{
     SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -58,6 +58,16 @@ impl InputInjector {
 
     pub fn set_target_monitor(&mut self, target_monitor: MonitorRect) {
         self.target_monitor = target_monitor;
+    }
+
+    /// Windows refused the synthetic touch device (finger input can't be injected).
+    pub fn touch_unavailable(&self) -> bool {
+        self.touch_init_failed
+    }
+
+    /// Windows refused the synthetic pen device.
+    pub fn pen_unavailable(&self) -> bool {
+        self.pen_init_failed
     }
 
     pub fn target_monitor(&self) -> MonitorRect {
@@ -128,15 +138,35 @@ impl InputInjector {
         let Some(dev) = self.ensure_touch_device() else {
             return InputResult::default();
         };
+        let first = contacts[0];
         match dev.inject_frame(&contacts) {
-            Ok(()) => InputResult {
-                injected: 1,
-                uipi_blocked: false,
-            },
-            Err(code) => InputResult {
-                injected: 0,
-                uipi_blocked: code == 5 || code == 0x8007_0005,
-            },
+            Ok(()) => {
+                debug!(
+                    n = contacts.len(),
+                    x = first.x,
+                    y = first.y,
+                    flags = format_args!("{:#x}", first.pointer_flags),
+                    "touch injected"
+                );
+                InputResult {
+                    injected: 1,
+                    uipi_blocked: false,
+                }
+            }
+            Err(code) => {
+                // Per-frame, so debug only; the host UI shows blocked touches as a count.
+                debug!(
+                    code = format_args!("{code:#x}"),
+                    x = first.x,
+                    y = first.y,
+                    flags = format_args!("{:#x}", first.pointer_flags),
+                    "touch injection failed"
+                );
+                InputResult {
+                    injected: 0,
+                    uipi_blocked: code == 5 || code == 0x8007_0005,
+                }
+            }
         }
     }
 

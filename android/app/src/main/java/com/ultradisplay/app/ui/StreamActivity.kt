@@ -3,6 +3,7 @@ package com.ultradisplay.app.ui
 import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.util.TypedValue
 import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
@@ -12,11 +13,11 @@ import android.view.View
 import android.view.WindowInsets
 import android.view.WindowInsetsController
 import android.view.WindowManager
-import android.widget.Button
 import android.widget.FrameLayout
-import android.widget.LinearLayout
 import android.widget.TextView
 import androidx.activity.ComponentActivity
+import androidx.compose.ui.platform.ComposeView
+import androidx.compose.ui.platform.ViewCompositionStrategy
 import com.ultradisplay.app.input.InputController
 import com.ultradisplay.app.input.StylusMath
 import com.ultradisplay.app.protocol.UltraProtocol
@@ -35,12 +36,14 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private lateinit var surfaceView: SurfaceView
     private lateinit var cursorOverlay: CursorOverlayView
     private lateinit var hudView: TextView
-    private lateinit var errorCard: LinearLayout
-    private lateinit var errorMsgView: TextView
-    private lateinit var errorPrimaryBtn: Button
-    private lateinit var modeBtn: Button
-    private lateinit var resetZoomBtn: Button
+    private lateinit var overlayView: ComposeView
+    private lateinit var assistView: AssistiveFloatingView
+    private lateinit var menuView: ComposeView
+    private lateinit var rootView: FrameLayout
     private lateinit var inputController: InputController
+
+    /** State shared with the Compose overlays in StreamOverlays.kt. */
+    private val ui = StreamUiState()
 
     @Volatile
     private var decoder: LowLatencyDecoder? = null
@@ -53,28 +56,33 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
     private var streamHeight: Int = 1080
     private var showHud: Boolean = true
     private var cursorOverlayEnabled: Boolean = true
-    private var pillExpanded: Boolean = false
+    private var hostName: String = ""
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         requestHighestRefreshRate()
 
-        showHud = intent.getBooleanExtra("showHud", true)
-        cursorOverlayEnabled = intent.getBooleanExtra("hardwareCursor", true)
+        showHud = intent.getBooleanExtra(LaunchExtras.SHOW_HUD, false)
+        cursorOverlayEnabled = intent.getBooleanExtra(LaunchExtras.HARDWARE_CURSOR, true)
 
         val curve = runCatching {
-            StylusMath.PressureCurve.valueOf(intent.getStringExtra("pressureCurve") ?: "LINEAR")
+            StylusMath.PressureCurve.valueOf(intent.getStringExtra(LaunchExtras.PRESSURE_CURVE) ?: "LINEAR")
         }.getOrDefault(StylusMath.PressureCurve.LINEAR)
         val palm = runCatching {
-            InputController.PalmRejectionMode.valueOf(intent.getStringExtra("palmRejection") ?: "SMART")
+            InputController.PalmRejectionMode.valueOf(intent.getStringExtra(LaunchExtras.PALM_REJECTION) ?: "SMART")
         }.getOrDefault(InputController.PalmRejectionMode.SMART)
         val sideBtn = runCatching {
-            InputController.SideButtonAction.valueOf(intent.getStringExtra("sideButton") ?: "BARREL")
+            InputController.SideButtonAction.valueOf(intent.getStringExtra(LaunchExtras.SIDE_BUTTON) ?: "BARREL")
         }.getOrDefault(InputController.SideButtonAction.BARREL)
         val touchMode = runCatching {
-            InputController.TouchInputMode.valueOf(intent.getStringExtra("touchMode") ?: "DIRECT")
+            InputController.TouchInputMode.valueOf(intent.getStringExtra(LaunchExtras.TOUCH_MODE) ?: "DIRECT")
         }.getOrDefault(InputController.TouchInputMode.DIRECT)
+        hostName = intent.getStringExtra(LaunchExtras.HOST_NAME)
+            ?: intent.getStringExtra(LaunchExtras.HOST_IP) ?: "your PC"
+        ui.showHud.value = showHud
+        ui.cursorOn.value = cursorOverlayEnabled
+        ui.touchMode.value = touchMode
 
         inputController = InputController(
             pressureCurve = curve,
@@ -94,9 +102,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                 viewportContainer.scaleY = zoom
                 viewportContainer.translationX = panX
                 viewportContainer.translationY = panY
-                if (::resetZoomBtn.isInitialized) {
-                    resetZoomBtn.visibility = if (zoom > 1.05f) View.VISIBLE else View.GONE
-                }
+                ui.zoomed.value = zoom > 1.05f
             }
         )
 
@@ -130,15 +136,31 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
 
         hudView = TextView(this).apply {
             setTextColor(Color.WHITE)
-            setBackgroundColor(0x99000000.toInt())
-            textSize = 12f
-            setPadding(20, 10, 20, 10)
-            text = "Connecting..."
-            visibility = if (showHud) View.VISIBLE else View.GONE
+            background = GradientDrawable().apply {
+                setColor(0xB3060A18.toInt())
+                cornerRadius = dp(12f)
+            }
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+            val h = dp(12f).toInt()
+            val v = dp(6f).toInt()
+            setPadding(h, v, h, v)
+            visibility = View.GONE
         }
 
-        val edgePill = buildEdgePill()
-        errorCard = buildErrorCard()
+        val assist = assistActions()
+        assistView = AssistiveFloatingView(this, assist).apply {
+            visibility = View.INVISIBLE // shown once placed at its saved position
+        }
+        menuView = ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent { if (ui.menuOpen.value) AssistiveMenu(ui, assist) }
+            visibility = View.GONE
+        }
+        overlayView = ComposeView(this).apply {
+            setViewCompositionStrategy(ViewCompositionStrategy.DisposeOnViewTreeLifecycleDestroyed)
+            setContent { StreamOverlay(ui, overlayActions()) }
+            visibility = View.GONE
+        }
 
         root.addView(
             viewportContainer,
@@ -158,185 +180,159 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                 FrameLayout.LayoutParams.WRAP_CONTENT
             ).apply {
                 gravity = Gravity.TOP or Gravity.START
-                setMargins(24, 24, 24, 24)
+                val m = dp(12f).toInt()
+                setMargins(m, m, m, m)
             }
         )
+        // Full-screen while connecting or after an error (blocks input to the empty stream underneath).
         root.addView(
-            edgePill,
+            overlayView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        // The floating button is a small view moved with translationX/Y, so it never covers
+        // (or steals touches from) the rest of the PC screen.
+        root.addView(
+            assistView,
             FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.TOP or Gravity.END
-                setMargins(24, 24, 24, 24)
-            }
-        )
-        root.addView(
-            errorCard,
-            FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.WRAP_CONTENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT
-            ).apply {
-                gravity = Gravity.CENTER
-                setMargins(48, 48, 48, 48)
-            }
+                Gravity.TOP or Gravity.START
+            )
         )
+        // Full-screen only while the menu is open.
+        root.addView(
+            menuView,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT
+            )
+        )
+        root.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+            if (r - l != orr - ol || b - t != ob - ot) root.post { placeAssistFromPrefs() }
+        }
+        assistView.addOnLayoutChangeListener { _, l, t, r, b, ol, ot, orr, ob ->
+            if (r - l != orr - ol || b - t != ob - ot) root.post { placeAssistFromPrefs() }
+        }
+        rootView = root
 
         setContentView(root)
         enableImmersiveFullscreen()
     }
 
-    private fun buildErrorCard(): LinearLayout {
-        val bg = GradientDrawable().apply {
-            setColor(0xEE171C26.toInt())
-            cornerRadius = 28f
-            setStroke(2, 0xFF2D3748.toInt())
-        }
-        val card = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = bg
-            setPadding(40, 32, 40, 32)
-            gravity = Gravity.CENTER_HORIZONTAL
-            visibility = View.GONE
-        }
-        errorMsgView = TextView(this).apply {
-            setTextColor(Color.WHITE)
-            textSize = 15f
-            gravity = Gravity.CENTER
-            setPadding(0, 0, 0, 24)
-        }
-        val btnRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        errorPrimaryBtn = Button(this).apply {
-            text = "Retry"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0xFF4F46E5.toInt())
-            setPadding(28, 14, 28, 14)
-        }
-        val backBtn = Button(this).apply {
-            text = "Back"
-            setTextColor(Color.WHITE)
-            setBackgroundColor(0xFF334155.toInt())
-            setPadding(28, 14, 28, 14)
-            setOnClickListener { finish() }
-        }
-        btnRow.addView(
-            errorPrimaryBtn,
-            LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { setMargins(0, 0, 20, 0) }
+    private fun dp(v: Float): Float = v * resources.displayMetrics.density
+
+    private fun sendChord(mods: Int, vk: Int) {
+        client?.sendRelativeInput(
+            UltraProtocol.RelativeInput(
+                kind = UltraProtocol.REL_KIND_KEY_CHORD,
+                buttonsOrMods = mods,
+                dxOrVk = vk
+            )
         )
-        btnRow.addView(backBtn)
-        card.addView(errorMsgView)
-        card.addView(btnRow)
-        return card
     }
 
-    private fun buildEdgePill(): LinearLayout {
-        val pillBg = GradientDrawable().apply {
-            setColor(0xBB161B24.toInt())
-            cornerRadius = 32f
-        }
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            background = pillBg
-            setPadding(12, 6, 12, 6)
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val actionsRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            visibility = View.GONE
-        }
-
-        fun makeActionBtn(label: String, onClick: () -> Unit): Button {
-            return Button(this).apply {
-                text = label
-                textSize = 11f
-                setTextColor(Color.WHITE)
-                setBackgroundColor(Color.TRANSPARENT)
-                setPadding(14, 4, 14, 4)
-                minWidth = 0
-                minimumWidth = 0
-                minHeight = 0
-                minimumHeight = 0
-                setOnClickListener { onClick() }
-            }
-        }
-
-        modeBtn = makeActionBtn(inputController.touchMode.label) {
+    private fun assistActions() = AssistiveActions(
+        onDrag = { dx, dy ->
+            assistView.animate().cancel()
+            assistView.translationX = (assistView.translationX + dx).coerceIn(0f, maxAssistX())
+            assistView.translationY = (assistView.translationY + dy).coerceIn(minAssistY(), maxAssistY())
+        },
+        onDragEnd = { snapAssistToEdge() },
+        onMenuOpenChanged = { open ->
+            ui.menuOpen.value = open
+            menuView.visibility = if (open) View.VISIBLE else View.GONE
+            assistView.visibility = if (open) View.INVISIBLE else View.VISIBLE
+        },
+        onCycleTouchMode = {
             val modes = InputController.TouchInputMode.entries
             val next = modes[(inputController.touchMode.ordinal + 1) % modes.size]
             inputController.touchMode = next
-            modeBtn.text = next.label
-        }
-        resetZoomBtn = makeActionBtn("1x") {
-            inputController.resetZoom()
-        }.apply { visibility = View.GONE }
+            ui.touchMode.value = next
+            // Remember it for the next connection too.
+            AppPrefs.prefs(this).edit().putString(AppPrefs.KEY_TOUCH_MODE, next.name).apply()
+        },
+        onResetZoom = { inputController.resetZoom() },
+        onToggleHud = {
+            showHud = !showHud
+            ui.showHud.value = showHud
+            AppPrefs.prefs(this).edit().putBoolean(AppPrefs.KEY_SHOW_HUD, showHud).apply()
+            updateHudVisibility()
+        },
+        onToggleCursor = {
+            cursorOverlayEnabled = !cursorOverlayEnabled
+            ui.cursorOn.value = cursorOverlayEnabled
+            cursorOverlay.setOverlayEnabled(cursorOverlayEnabled)
+        },
+        onRefreshImage = { client?.requestIdr() },
+        onKeyChord = { mods, vk -> sendChord(mods, vk) },
+        onExit = { finish() }
+    )
 
-        actionsRow.addView(modeBtn)
-        actionsRow.addView(resetZoomBtn)
-        actionsRow.addView(
-            makeActionBtn("Undo") {
-                client?.sendRelativeInput(
-                    UltraProtocol.RelativeInput(
-                        kind = UltraProtocol.REL_KIND_KEY_CHORD,
-                        buttonsOrMods = UltraProtocol.MOD_CTRL,
-                        dxOrVk = 0x5A
-                    )
-                )
-            }
-        )
-        actionsRow.addView(
-            makeActionBtn("Redo") {
-                client?.sendRelativeInput(
-                    UltraProtocol.RelativeInput(
-                        kind = UltraProtocol.REL_KIND_KEY_CHORD,
-                        buttonsOrMods = UltraProtocol.MOD_CTRL,
-                        dxOrVk = 0x59
-                    )
-                )
-            }
-        )
-        actionsRow.addView(
-            makeActionBtn("HUD") {
-                showHud = !showHud
-                hudView.visibility = if (showHud) View.VISIBLE else View.GONE
-            }
-        )
-        actionsRow.addView(
-            makeActionBtn("Cursor") {
-                cursorOverlayEnabled = !cursorOverlayEnabled
-                cursorOverlay.setOverlayEnabled(cursorOverlayEnabled)
-            }
-        )
-        actionsRow.addView(
-            makeActionBtn("Key") {
-                client?.requestIdr()
-            }
-        )
-        actionsRow.addView(
-            makeActionBtn("Exit") {
-                finish()
-            }
-        )
+    private fun assistMargin(): Float = dp(8f)
 
-        val toggleBtn = makeActionBtn("UD") {
-            pillExpanded = !pillExpanded
-            actionsRow.visibility = if (pillExpanded) View.VISIBLE else View.GONE
-        }
+    private fun maxAssistX(): Float =
+        (rootView.width - assistView.width - assistMargin()).coerceAtLeast(assistMargin())
 
-        container.addView(toggleBtn)
-        container.addView(actionsRow)
-        return container
+    private fun minAssistY(): Float = assistMargin()
+
+    private fun maxAssistY(): Float =
+        (rootView.height - assistView.height - assistMargin()).coerceAtLeast(minAssistY())
+
+    /** Puts the floating button at its saved side and height (default: right side, upper quarter). */
+    private fun placeAssistFromPrefs() {
+        if (rootView.width <= 0 || assistView.width <= 0) return
+        val p = AppPrefs.prefs(this)
+        val right = p.getBoolean(AppPrefs.KEY_ASSIST_EDGE_RIGHT, true)
+        val frac = p.getFloat(AppPrefs.KEY_ASSIST_Y, 0.25f).coerceIn(0f, 1f)
+        assistView.translationX = if (right) maxAssistX() else assistMargin()
+        assistView.translationY = minAssistY() + (maxAssistY() - minAssistY()) * frac
+        if (!ui.menuOpen.value) assistView.visibility = View.VISIBLE
+    }
+
+    /** Springs the button to the nearer left/right side and remembers where it is. */
+    private fun snapAssistToEdge() {
+        val centerX = assistView.translationX + assistView.width / 2f
+        val right = centerX > rootView.width / 2f
+        val targetX = if (right) maxAssistX() else assistMargin()
+        assistView.animate()
+            .translationX(targetX)
+            .setDuration(220)
+            .setInterpolator(android.view.animation.OvershootInterpolator(1.1f))
+            .start()
+        val span = (maxAssistY() - minAssistY()).coerceAtLeast(1f)
+        val frac = ((assistView.translationY - minAssistY()) / span).coerceIn(0f, 1f)
+        AppPrefs.prefs(this).edit()
+            .putBoolean(AppPrefs.KEY_ASSIST_EDGE_RIGHT, right)
+            .putFloat(AppPrefs.KEY_ASSIST_Y, frac)
+            .apply()
+    }
+
+    private fun overlayActions() = StreamOverlayActions(
+        onRetry = { activeHolder?.let { h -> startStream(h, currentDisplayMode) } },
+        onUseMirror = {
+            AppPrefs.prefs(this).edit().putString(AppPrefs.KEY_DISPLAY_MODE, "mirror").apply()
+            activeHolder?.let { h -> startStream(h, "mirror") }
+        },
+        onChooseAnotherPc = { finish() }
+    )
+
+    private fun setOverlay(state: OverlayState) {
+        ui.overlay.value = state
+        overlayView.visibility = if (state is OverlayState.None) View.GONE else View.VISIBLE
+        updateHudVisibility()
+    }
+
+    private fun updateHudVisibility() {
+        val live = ui.overlay.value is OverlayState.None
+        hudView.visibility = if (showHud && live && !hudView.text.isNullOrEmpty()) View.VISIBLE else View.GONE
     }
 
     override fun surfaceCreated(holder: SurfaceHolder) {
         activeHolder = holder
-        val initialMode = intent.getStringExtra("displayMode") ?: "mirror"
+        val initialMode = intent.getStringExtra(LaunchExtras.DISPLAY_MODE) ?: "mirror"
         startStream(holder, initialMode)
     }
 
@@ -345,22 +341,21 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
         client = null
         currentDisplayMode = displayMode
         runOnUiThread {
-            errorCard.visibility = View.GONE
-            hudView.text = "Connecting..."
-            hudView.visibility = if (showHud) View.VISIBLE else View.GONE
+            hudView.text = ""
+            setOverlay(OverlayState.Connecting(hostName = hostName, secondScreen = displayMode == "extend"))
         }
 
-        val hostIp = intent.getStringExtra("hostIp") ?: "127.0.0.1"
-        val port = intent.getIntExtra("port", UltraProtocol.DEFAULT_PORT)
-        val useAdb = intent.getBooleanExtra("useAdbTcp", false)
-        val fps = intent.getIntExtra("targetFps", 120)
-        val maxKbps = intent.getIntExtra("maxBitrateKbps", 40_000)
-        val preferHevc = intent.getBooleanExtra("preferHevc", true)
-        val extendPosition = intent.getStringExtra("extendPosition") ?: "right"
-        val pairingPin = intent.getStringExtra("pairingPin") ?: ""
-        val hostPubKeyB64 = intent.getStringExtra("hostPubKeyB64") ?: ""
-        val rawLan = intent.getBooleanExtra("rawLan", false)
-        val hostNameExtra = intent.getStringExtra("hostName") ?: hostIp
+        val hostIp = intent.getStringExtra(LaunchExtras.HOST_IP) ?: "127.0.0.1"
+        val port = intent.getIntExtra(LaunchExtras.PORT, UltraProtocol.DEFAULT_PORT)
+        val useAdb = intent.getBooleanExtra(LaunchExtras.USE_ADB_TCP, false)
+        val fps = intent.getIntExtra(LaunchExtras.TARGET_FPS, 120)
+        val maxKbps = intent.getIntExtra(LaunchExtras.MAX_BITRATE_KBPS, 40_000)
+        val preferHevc = intent.getBooleanExtra(LaunchExtras.PREFER_HEVC, true)
+        val extendPosition = intent.getStringExtra(LaunchExtras.EXTEND_POSITION) ?: "right"
+        val pairingPin = intent.getStringExtra(LaunchExtras.PAIRING_PIN) ?: ""
+        val hostPubKeyB64 = intent.getStringExtra(LaunchExtras.HOST_PUB_KEY) ?: ""
+        val rawLan = intent.getBooleanExtra(LaunchExtras.RAW_LAN, false)
+        val hostNameExtra = intent.getStringExtra(LaunchExtras.HOST_NAME) ?: hostIp
 
         val rawW: Int
         val rawH: Int
@@ -373,8 +368,19 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             rawW = metrics.widthPixels
             rawH = metrics.heightPixels
         }
-        val reqW = (maxOf(rawW, rawH) and 1.inv()).coerceAtLeast(640)
-        val reqH = (minOf(rawW, rawH) and 1.inv()).coerceAtLeast(360)
+        val resolution = StreamResolution.fromName(intent.getStringExtra(LaunchExtras.RESOLUTION))
+        val (scaledW, scaledH) = resolution.sizeFor(rawW, rawH)
+        val reqW = scaledW.coerceAtLeast(640)
+        val reqH = scaledH.coerceAtLeast(360)
+
+        // One-time tip: 120 Hz over Wi-Fi is often too much when the PC is on Wi-Fi as well.
+        val prefs = AppPrefs.prefs(this)
+        ui.connectHint.value = if (!useAdb && fps >= 120 && !prefs.getBoolean(AppPrefs.KEY_WIFI_HINT_SHOWN, false)) {
+            prefs.edit().putBoolean(AppPrefs.KEY_WIFI_HINT_SHOWN, true).apply()
+            "Tip: on Wi-Fi, the Balanced setting (90 Hz) is usually smoother. Change it in Settings > Picture quality."
+        } else {
+            null
+        }
 
         val streamClient = StreamClient(
             context = applicationContext,
@@ -406,7 +412,7 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
                     )
                 }
                 runOnUiThread {
-                    errorCard.visibility = View.GONE
+                    setOverlay(OverlayState.None)
                     val isHevc = ack.codecs.any { it.equals("hevc", ignoreCase = true) }
                     inputController.streamWidth = ack.width
                     inputController.streamHeight = ack.height
@@ -436,38 +442,25 @@ class StreamActivity : ComponentActivity(), SurfaceHolder.Callback {
             },
             onMetrics = { m ->
                 runOnUiThread {
-                    if (showHud) {
-                        hudView.text =
-                            "${m.linkLabel} (${m.displayMode}) | ${m.fps} fps | ${"%.1f".format(m.bitrateMbps)} Mbps | " +
-                            "RTT ${"%.1f".format(m.rttMs)} ms | Dec ${"%.1f".format(m.decodeMs)} ms | " +
-                            "Loss ${"%.1f".format(m.lossPct)}% | FEC ${m.fecRecoveredCount}"
+                    hudView.text = buildString {
+                        append("${m.linkLabel} · ${m.fps} fps · ${"%.1f".format(m.bitrateMbps)} Mbps · ")
+                        append("Delay ${"%.1f".format(m.rttMs)} ms · Decode ${"%.1f".format(m.decodeMs)} ms · ")
+                        append("Loss ${"%.1f".format(m.lossPct)}%")
+                        if (m.fecRecoveredCount > 0) append(" · Repaired ${m.fecRecoveredCount}")
                     }
+                    updateHudVisibility()
                 }
             },
             onError = { msg, code ->
                 runOnUiThread {
-                    hudView.visibility = View.VISIBLE
-                    hudView.text = "Disconnected: $msg"
-                    val isExtendError = isExtendErrorCode(code)
-                    errorMsgView.text = if (isExtendError) {
-                        "Extend Mode unavailable.\n\n$msg\n\nMirror Mode works without a second monitor."
-                    } else {
-                        "Disconnected:\n$msg"
-                    }
-                    if (isExtendError) {
-                        errorPrimaryBtn.text = "Switch to Mirror Mode"
-                        errorPrimaryBtn.setOnClickListener {
-                            getSharedPreferences("ultra_display_prefs", MODE_PRIVATE)
-                                .edit().putString("display_mode", "mirror").apply()
-                            activeHolder?.let { h -> startStream(h, "mirror") }
-                        }
-                    } else {
-                        errorPrimaryBtn.text = "Retry"
-                        errorPrimaryBtn.setOnClickListener {
-                            activeHolder?.let { h -> startStream(h, currentDisplayMode) }
-                        }
-                    }
-                    errorCard.visibility = View.VISIBLE
+                    val (body, details) = splitDetails(msg)
+                    setOverlay(
+                        OverlayState.Error(
+                            message = body,
+                            details = details ?: code?.takeIf { it.isNotBlank() },
+                            extendFailed = isExtendErrorCode(code)
+                        )
+                    )
                 }
             }
         )

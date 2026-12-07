@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Brand: navy tile with a cyan -> deep blue "U" and a silver "D" (assets/brand/ud-monogram-source.png). -->
+    <color name="ic_launcher_background">#060A18</color>
+    <color name="brand_navy">#060A18</color>
+    <color name="brand_cyan">#00C6FF</color>
+    <color name="brand_blue">#0A84FF</color>
+    <color name="brand_deep_blue">#0047E0</color>
+    <color name="brand_silver">#A9B8E0</color>
+    <color name="brand_silver_light">#E9EDF8</color>
+    <!-- Legacy name; the violet accent became the logo's silver. -->
+    <color name="brand_violet">#A9B8E0</color>
+    <color name="window_background">#F4F6FB</color>
+</resources>

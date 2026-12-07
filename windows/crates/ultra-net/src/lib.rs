@@ -31,6 +31,12 @@ pub struct StreamStats {
     pub pen_events_injected: AtomicU64,
     pub touch_events_injected: AtomicU64,
     pub uipi_blocked_count: AtomicU64,
+    /// Windows refused to create the synthetic touch / pen device, so input is dropped.
+    pub touch_device_failed: AtomicBool,
+    pub pen_device_failed: AtomicBool,
+    /// Encoded stream size of the current session.
+    pub stream_width: AtomicU32,
+    pub stream_height: AtomicU32,
 }
 
 impl StreamStats {
@@ -53,5 +59,9 @@ impl StreamStats {
         self.loss_permille.store(0, Ordering::Relaxed);
         self.pacing_window_us.store(0, Ordering::Relaxed);
         self.uipi_blocked_count.store(0, Ordering::Relaxed);
+        self.touch_device_failed.store(false, Ordering::Relaxed);
+        self.pen_device_failed.store(false, Ordering::Relaxed);
+        self.stream_width.store(0, Ordering::Relaxed);
+        self.stream_height.store(0, Ordering::Relaxed);
     }
 }

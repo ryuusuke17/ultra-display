@@ -48,9 +48,9 @@ $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIde
 if ($isAdmin) {
     netsh advfirewall firewall delete rule name="Ultra Display UDP" 2>$null | Out-Null
     netsh advfirewall firewall delete rule name="Ultra Display ADB TCP" 2>$null | Out-Null
-    netsh advfirewall firewall add rule name="Ultra Display UDP" dir=in action=allow protocol=UDP localport=48789-48795 | Out-Null
-    netsh advfirewall firewall add rule name="Ultra Display ADB TCP" dir=in action=allow protocol=TCP localport=48790-48795 | Out-Null
-    Write-Host "Configured Windows Firewall rules for ports 48789-48795." -ForegroundColor Green
+    netsh advfirewall firewall add rule name="Ultra Display UDP" dir=in action=allow protocol=UDP localport=48789-48800 | Out-Null
+    netsh advfirewall firewall add rule name="Ultra Display ADB TCP" dir=in action=allow protocol=TCP localport=48790-48800 | Out-Null
+    Write-Host "Configured Windows Firewall rules for ports 48789-48800." -ForegroundColor Green
 } else {
     Write-Host "Tip: When Windows asks for Firewall access on first launch, allow Private Networks so Wi-Fi/Hotspot connects." -ForegroundColor Cyan
 }

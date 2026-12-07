@@ -25,7 +25,8 @@ windows/                       # Rust Cargo workspace (resolver = "2")
     ultra-net/                 # NetServer (UDP + ADB TCP), adb reverse watcher, discovery, USB tether, Wi-Fi QoS
     ultra-input/               # Win32 CreateSyntheticPointerDevice (PT_PEN/PT_TOUCH), SendInput mouse/kbd, UIPI
     ultra-vdd/                 # Virtual Display Driver (MttVDD) config/pipe/installer + SetDisplayConfig topology
-    ultra-desktop/             # eframe/egui host dashboard, Win32 tray icon, main capture/encode/stream session
+    ultra-desktop/             # eframe/egui host app (src/ui/{app,theme,widgets}.rs), tray.rs, session.rs (capture/encode/stream),
+                               # prefs.rs (%APPDATA%\UltraDisplay\host.ini), selftest.rs (--selftest-extend), build.rs (exe icon + manifest)
 android/                       # Kotlin + Jetpack Compose client (applicationId: com.ultradisplay.app)
   app/src/main/java/com/ultradisplay/app/
     MainActivity.kt            # Launcher activity + USB auto-connect exit suppression
@@ -33,7 +34,9 @@ android/                       # Kotlin + Jetpack Compose client (applicationId:
     transport/                 # DiscoveryClient.kt, StreamClient.kt, PairedHostStore.kt
     video/                     # LowLatencyDecoder.kt (async MediaCodec -> SurfaceView)
     input/                     # InputController.kt, StylusMath.kt
-    ui/                        # HomeScreen.kt, StreamActivity.kt (non-exported), CursorOverlayView.kt
+    ui/                        # HomeScreen.kt (Connect), SettingsScreen.kt, Components.kt, AppPrefs.kt (prefs + LaunchExtras + StreamResolution),
+                               # StreamActivity.kt (non-exported) + StreamOverlays.kt (overlays), AssistiveFloatingView.kt (floating button,
+                               # a plain View so it always claims its touches), AssistiveButton.kt (3x3 Compose menu), CursorOverlayView.kt, theme/Theme.kt
   app/src/test/java/com/ultradisplay/app/
     ProtocolAndFecTest.kt      # Protocol framing, CursorShape RLE, Cauchy FEC, reassembler tests
     StylusMathTest.kt          # Stylus tilt/orientation/pressure math tests
@@ -92,7 +95,7 @@ cargo build --manifest-path "windows/Cargo.toml" --release --target aarch64-pc-w
 # Build x64 release
 cargo build --manifest-path "windows/Cargo.toml" --release --target x86_64-pc-windows-msvc
 
-# Run all Rust workspace unit tests (39 tests across 6 crates; uses loopback UDP & DXGI probe)
+# Run all Rust workspace unit tests (50 tests across 7 crates; uses loopback UDP & DXGI probe)
 # Read-only probe of this PC's VDD / display state:
 #   cargo test --manifest-path "windows/Cargo.toml" -p ultra-vdd -- --ignored --nocapture
 cargo test --manifest-path "windows/Cargo.toml" --workspace
@@ -106,7 +109,7 @@ $env:RUST_LOG = "debug"; .\windows\target\aarch64-pc-windows-msvc\release\ultra-
 Gradle dependencies are cached locally; `--no-daemon --offline` works without network access.
 
 ```powershell
-# Run JVM unit tests (15 tests: ProtocolAndFecTest + StylusMathTest) and build signed release APK
+# Run JVM unit tests (30 tests: ProtocolAndFec, StylusMath, StreamResolution, ExtendErrorMapping, ConnectUiLogic) and build signed release APK
 Push-Location android
 .\gradlew.bat testDebugUnitTest assembleRelease --no-daemon --offline
 Pop-Location
@@ -172,10 +175,19 @@ Any change to wire structures, FEC math, or handshake JSON **must** be updated i
 - **DXGI duplication after mode/topology changes (`duplicator.rs`)**:
   - `DuplicateOutput(1)` returns `E_ACCESSDENIED` / `NOT_CURRENTLY_AVAILABLE` / `UNSUPPORTED` for ~1 s after a display mode change (seen on Adreno X1-85 extending onto a dummy plug). `duplicate_output_for` retries those for up to 3 s; keep it.
   - The encoder output size is `fit_output_size`: aspect-preserving, never upscaled. The client letterboxes (`StreamActivity.fitViewportToStream` + `StylusMath.fitInside`, the same fit `mapViewToNormalized` assumes). Never scale each axis on its own.
+- **Input desktop rights (`duplicator.rs::bind_thread_to_input_desktop`)**: the session thread that owns the duplicator also injects pen/touch/mouse/keys. `OpenInputDesktop` must ask for all desktop rights (`0x01FF`, incl. `DESKTOP_JOURNALPLAYBACK`); with only read/switch rights every `InjectSyntheticPointerInput` / `SendInput` failed with `E_ACCESSDENIED` (0x80070005), so no touch or pen ever reached Windows.
+- **Media Foundation encoder teardown (`mf_encoder.rs` `Drop`)**: hardware MFTs are async and keep work items on RTWorkQ. Releasing one without stopping it crashed the PC app seconds after a reconnect or rebuild (access violation on an RTWorkQ thread in `qcvidencarm64xmfthevc8380.dll`). `Drop` flushes, ends streaming, detaches the D3D manager, calls `IMFShutdown::Shutdown` and `IMFActivate::ShutdownObject`. `ActivePipeline` declares `encoder` before `duplicator` so the encoder shuts down before the D3D device and NV12 textures go away. Crash dumps land in `%LOCALAPPDATA%\CrashDumps`.
 - **D3D11 GPU Ring Synchronization (`vproc.rs`)**:
   - Keep `NV12_RING_SIZE = 8` and explicit `ID3D11DeviceContext::Flush()` after `VideoProcessorBlt` so asynchronous hardware encoding never reads a texture being overwritten by capture.
 - **Java `DatagramPacket` Length Truncation (`StreamClient.kt`, `DiscoveryClient.kt`)**:
   - `DatagramSocket.receive(dp)` mutates `dp.length` to the size of the received datagram and keeps that smaller length for subsequent receives. **Always call `dp.setLength(buf.size)` before every `receive(dp)`** (otherwise a 16-byte `PONG` permanently truncates all subsequent video shards to 16 bytes).
+- **Windows UDP connection reset (`transport.rs`)**:
+  - A tablet that closes its socket makes Windows report WSAECONNRESET on the next `recv_from` of the shared UDP socket. `disable_udp_connreset` turns that off (`SIO_UDP_CONNRESET` = 0), and the receive loop also `continue`s on reset/abort/refused. Never `break` out of that loop: before this the PC stopped hearing Wi-Fi tablets until restarted.
+  - A Wi-Fi peer silent for `UDP_PEER_TIMEOUT` (5 s) is reported once as `Disconnected`, like a closed USB socket. The tablet shows "Lost the connection" after `LINK_LOST_MS` (4 s) without packets.
+- **Wi-Fi discovery (`DiscoveryClient.kt`)**: hold a `WifiManager.MulticastLock` while listening (many Wi-Fi chips drop the PC's broadcast otherwise), and ping-sweep the /24 on ports 48790–48792 every 4 s (the host answers any Ping with a Pong) as a fallback. A beacon or Pong from a saved PC's name updates its saved address (`PairedHostStore.refreshAddress`).
+- **Palm rejection (`StylusMath.smartRejectsFinger`)**: "Smart" ignores fingers only while the pen hovers/touches and for 150 ms after its last event (500 ms safety timeout for a missing hover-exit). Pen `ACTION_UP` clears `stylusInRange`; `TOOL_TYPE_UNKNOWN` counts as a finger.
+- **Resolution**: the tablet asks for a size (Settings > Picture quality > Resolution: 100/75/62.5/50% of its screen, long side ≥ 1280) and the PC caps the long side (Quality > Advanced > Resolution, `max_long_side`, 0 = tablet's choice). The smaller wins (`cap_to_long_side`, `extend_size_capped`), like fps and bitrate. No protocol change: handshake `width`/`height` already mean "the size wanted".
+- **Bitrate on Wi-Fi (`abr.rs`)**: Wi-Fi/hotspot start at 60% of the max and ramp up; the delay baseline is re-learned every 200 ticks so clock drift can't pin the bitrate at the floor.
 - **Windows UDP Send Hot Path (`transport.rs`)**:
   - Never call `enumerate_local_interfaces()` / `GetAdaptersAddresses` per frame; `active_peer_is_usb_tether` is cached once in `set_active_peer`.
   - Keep 2 MB `SO_SNDBUF`/`SO_RCVBUF` on the host UDP socket to prevent burst drops on large 120 Hz IDR frames.
@@ -195,7 +207,15 @@ Any change to wire structures, FEC math, or handshake JSON **must** be updated i
 
 ---
 
+## Brand & UI
+
+- Icon source: `assets/brand/ud-monogram-source.png` (UD monogram, already transparent; every icon puts it on a navy `#060A18` tile because the silver D vanishes on white). `python packaging/brand/generate_icons.py` (Pillow) regenerates the exe `.ico`, window/tray PNGs and Android mipmaps/drawables; never hand-edit those outputs.
+- Brand colors (from the monogram): cyan `#00C6FF`, blue `#0A84FF`, deep blue `#0047E0`, silver `#A9B8E0` / `#E9EDF8`, navy `#060A18` (launcher background `#060A18`). The old violet slot (`Brand.Violet`, `VIOLET`, `brand_violet`) now holds silver. Both apps follow the system light/dark theme with a System/Light/Dark override (host: About page; Android: Settings > Appearance).
+- Write user-facing text in plain words ("Second screen", "USB cable", "Refresh picture"), not protocol terms (VDD, IDR, FEC, ADB). Wire values (`display_mode = "extend"`, error codes) are unchanged.
+- Android has no `core-splashscreen` in the offline Gradle cache: the splash uses `values-v31` `windowSplashScreen*` attributes plus a layer-list for API < 31, and `MainActivity` swaps `Theme.UltraDisplay.Launch` for `Theme.UltraDisplay` before `super.onCreate`.
+- `ultra-desktop` is a GUI-subsystem exe in release builds; `--selftest-extend [WxH@Hz] [--duplicate]` attaches to the parent console and exits 0 (PASS) or 1.
+
 ## Known Issues & Open Items
 
-- **Extend Mode on ARM64 + Secure Boot**: needs a Microsoft-signed IddCx driver (own fork of the MIT VirtualDrivers driver, attestation-signed through Partner Center with an EV certificate). Until then those PCs get `EXTEND_DRIVER_BLOCKED` unless a physical monitor/dummy plug is attached. Dummy-plug Extend is verified end to end on Snapdragon X (Adreno X1-85) + Xiaomi Pad (2560x1600) over USB ADB with an HDP-V105 4K HDMI dummy: it has no 16:10 mode above 1440x900, so it runs 1920x1080@120, letterboxed. Pen/touch placement inside the letterbox is unit-tested but not yet checked with a physical pen. The Extend success path with MttVDD has only been unit-tested; verify it end to end on an x64 PC.
+- **Extend Mode on ARM64 + Secure Boot**: needs a Microsoft-signed IddCx driver (own fork of the MIT VirtualDrivers driver, attestation-signed through Partner Center with an EV certificate). Until then those PCs get `EXTEND_DRIVER_BLOCKED` unless a physical monitor/dummy plug is attached. Dummy-plug Extend is verified end to end on Snapdragon X (Adreno X1-85) + Xiaomi Pad (2560x1600) over USB ADB with an HDP-V105 4K HDMI dummy: it has no 16:10 mode above 1440x900, so it runs 1920x1080@120, letterboxed. Pen/touch placement inside the letterbox is unit-tested but not yet checked with a physical pen. The Extend success path with MttVDD is hardened (clone guard, reload/pipe waits, settings encoding, LUID-remapped restore) but has only been unit-tested; verify it on an x64 PC with `ultra-desktop.exe --selftest-extend` (and `--duplicate`), then a live session.
 - **Protocol Doc Drift (`docs/protocol.md`)**: Update the `K (1..=128)` shard cap (`k <= 220` FEC / `k <= 1024` uncoded) and legacy PIN/encryption notes when next revising docs.

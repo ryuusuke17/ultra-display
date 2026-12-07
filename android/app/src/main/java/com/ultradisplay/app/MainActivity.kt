@@ -1,65 +1,69 @@
 package com.ultradisplay.app
 
-import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.darkColorScheme
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.lifecycle.lifecycleScope
 import com.ultradisplay.app.transport.DiscoveryClient
+import com.ultradisplay.app.ui.AppPrefs
 import com.ultradisplay.app.ui.HomeScreen
 import com.ultradisplay.app.ui.StreamActivity
+import com.ultradisplay.app.ui.theme.ThemeChoice
+import com.ultradisplay.app.ui.theme.UltraDisplayTheme
+import com.ultradisplay.app.ui.theme.isDarkFor
 
 class MainActivity : ComponentActivity() {
     private val discoveryClient = DiscoveryClient()
     private val suppressAutoConnect = mutableStateOf(false)
+    private val savedHostsVersion = mutableIntStateOf(0)
 
     private val streamLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        savedHostsVersion.intValue++ // a successful session may have saved a new PC
         if (result.data?.getBooleanExtra(StreamActivity.EXTRA_SUPPRESS_AUTO_CONNECT, false) == true) {
             suppressAutoConnect.value = true
         }
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The manifest starts us on the navy launch theme; switch to the app theme before drawing.
+        setTheme(R.style.Theme_UltraDisplay)
         super.onCreate(savedInstanceState)
 
+        val themeChoice = mutableStateOf(
+            ThemeChoice.fromKey(AppPrefs.prefs(this).getString(AppPrefs.KEY_THEME, null))
+        )
+
         setContent {
-            MaterialTheme(colorScheme = darkColorScheme()) {
+            val choice by themeChoice
+            val dark = isDarkFor(choice)
+            DisposableEffect(dark) {
+                val bars = if (dark) {
+                    SystemBarStyle.dark(android.graphics.Color.TRANSPARENT)
+                } else {
+                    SystemBarStyle.light(android.graphics.Color.TRANSPARENT, android.graphics.Color.TRANSPARENT)
+                }
+                enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
+                onDispose {}
+            }
+            UltraDisplayTheme(choice) {
                 val hosts by discoveryClient.hosts.collectAsState()
                 HomeScreen(
                     hosts = hosts,
                     suppressAutoConnect = suppressAutoConnect.value,
+                    savedHostsVersion = savedHostsVersion.intValue,
                     onResetAutoConnectSuppress = { suppressAutoConnect.value = false },
-                    onConnect = { cfg ->
-                        val intent = Intent(this, StreamActivity::class.java).apply {
-                            putExtra("hostIp", cfg.hostIp)
-                            putExtra("port", cfg.port)
-                            putExtra("useAdbTcp", cfg.useAdbTcp)
-                            putExtra("targetFps", cfg.targetFps)
-                            putExtra("maxBitrateKbps", cfg.maxBitrateKbps)
-                            putExtra("preferHevc", cfg.preferHevc)
-                            putExtra("showHud", cfg.showHud)
-                            putExtra("hardwareCursor", cfg.hardwareCursor)
-                            putExtra("pressureCurve", cfg.pressureCurve.name)
-                            putExtra("palmRejection", cfg.palmRejection.name)
-                            putExtra("sideButton", cfg.sideButton.name)
-                            putExtra("touchMode", cfg.touchMode.name)
-                            putExtra("displayMode", cfg.displayMode)
-                            putExtra("extendPosition", cfg.extendPosition)
-                            putExtra("pairingPin", cfg.pairingPin)
-                            putExtra("hostPubKeyB64", cfg.hostPubKeyB64)
-                            putExtra("rawLan", cfg.rawLan)
-                            putExtra("hostName", cfg.hostName)
-                        }
-                        streamLauncher.launch(intent)
-                    }
+                    onThemeChange = { themeChoice.value = it },
+                    onConnect = { cfg -> streamLauncher.launch(cfg.toIntent(this, StreamActivity::class.java)) }
                 )
             }
         }
@@ -67,7 +71,7 @@ class MainActivity : ComponentActivity() {
 
     override fun onStart() {
         super.onStart()
-        discoveryClient.start(lifecycleScope)
+        discoveryClient.start(lifecycleScope, this)
     }
 
     override fun onStop() {

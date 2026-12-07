@@ -2,6 +2,7 @@
 name = "ultra-desktop"
 version.workspace = true
 edition.workspace = true
+build = "build.rs"
 
 [dependencies]
 anyhow.workspace = true
@@ -15,3 +16,6 @@ ultra-net = { path = "../ultra-net" }
 ultra-input = { path = "../ultra-input" }
 ultra-vdd = { path = "../ultra-vdd" }
 windows.workspace = true
+
+[build-dependencies]
+winresource = "0.1"

@@ -97,4 +97,21 @@ object StylusMath {
             (viewH * streamAspect).roundToInt().coerceIn(1, viewW) to viewH
         }
     }
+
+    /** Fingers are ignored this long after the pen's last event (lift, hover, move). */
+    const val PALM_GRACE_MS = 150L
+
+    /** A pen "in range" with no event for this long is treated as gone (missed hover exit). */
+    const val PEN_RANGE_TIMEOUT_MS = 500L
+
+    /**
+     * Smart palm rejection: ignore fingers only while the pen is near the screen.
+     * `penInRange` is set by pen hover/contact and cleared by lift, hover exit and cancel; it is
+     * trusted for at most [PEN_RANGE_TIMEOUT_MS] so a missed hover exit can't block fingers.
+     */
+    fun smartRejectsFinger(penInRange: Boolean, nowMs: Long, lastPenEventMs: Long): Boolean {
+        if (lastPenEventMs <= 0L) return false
+        val sincePen = nowMs - lastPenEventMs
+        return sincePen < PALM_GRACE_MS || (penInRange && sincePen < PEN_RANGE_TIMEOUT_MS)
+    }
 }

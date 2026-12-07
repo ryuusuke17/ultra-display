@@ -31,6 +31,8 @@ pub struct DxgiDuplicator {
     pub d3d_context: ID3D11DeviceContext,
     adapter_index: u32,
     output_index: u32,
+    /// GDI name of the captured output (e.g. `\\.\DISPLAY3`), to detect index reshuffles.
+    output_name: String,
     duplication: Option<IDXGIOutputDuplication>,
     vproc: Nv12Converter,
     pub src_width: u32,
@@ -49,11 +51,26 @@ impl DxgiDuplicator {
     fn bind_thread_to_input_desktop() {
         unsafe {
             let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            if let Ok(hdesk) = OpenInputDesktop(
+            // The session thread that owns the duplicator also injects pen/touch/mouse input, and
+            // InjectSyntheticPointerInput / SendInput fail with E_ACCESSDENIED unless the thread's
+            // desktop handle has DESKTOP_JOURNALPLAYBACK. Ask for every desktop right (0x01FF:
+            // read/write objects, create window/menu, hooks, journal record/playback, enumerate,
+            // switch) and fall back to the read-only set if that is refused.
+            const DESKTOP_ALL_RIGHTS: u32 = 0x01FF;
+            const DESKTOP_READ_SWITCH: u32 = 0x0001 | 0x0100;
+            let opened = OpenInputDesktop(
                 DESKTOP_CONTROL_FLAGS(0),
                 false,
-                DESKTOP_ACCESS_FLAGS(0x0001 | 0x0100),
-            ) {
+                DESKTOP_ACCESS_FLAGS(DESKTOP_ALL_RIGHTS),
+            )
+            .or_else(|_| {
+                OpenInputDesktop(
+                    DESKTOP_CONTROL_FLAGS(0),
+                    false,
+                    DESKTOP_ACCESS_FLAGS(DESKTOP_READ_SWITCH),
+                )
+            });
+            if let Ok(hdesk) = opened {
                 if let Err(e) = SetThreadDesktop(hdesk) {
                     debug!(err = %e, "SetThreadDesktop skipped or failed");
                 }
@@ -181,6 +198,7 @@ impl DxgiDuplicator {
             let desc = output.GetDesc()?;
             let src_width = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(2) as u32;
             let src_height = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(2) as u32;
+            let output_name = wide_to_string(&desc.DeviceName);
 
             // Scale down (never up) with the source aspect preserved; the client letterboxes.
             let (out_width, out_height) = fit_output_size(src_width, src_height, target_width, target_height);
@@ -206,6 +224,7 @@ impl DxgiDuplicator {
                 d3d_context,
                 adapter_index,
                 output_index,
+                output_name,
                 duplication: Some(duplication),
                 vproc,
                 src_width,
@@ -226,6 +245,11 @@ impl DxgiDuplicator {
         self.last_shape.clone()
     }
 
+    /// Microseconds on the capture clock (the same clock as captured frames' timestamps).
+    pub fn clock_us(&self) -> u64 {
+        self.epoch.elapsed().as_micros() as u64
+    }
+
     pub fn cached_nv12(&self) -> Option<ID3D11Texture2D> {
         self.last_nv12.clone()
     }
@@ -237,6 +261,21 @@ impl DxgiDuplicator {
             let factory: IDXGIFactory1 = CreateDXGIFactory1()?;
             let adapter = factory.EnumAdapters1(self.adapter_index)?;
             let output = adapter.EnumOutputs(self.output_index)?;
+            // After a topology or mode change the same indices can point at another monitor, or
+            // the monitor can have a new size the converter was not built for. Both need a full
+            // pipeline rebuild (the session re-resolves the output by name), not a silent reuse.
+            let desc = output.GetDesc()?;
+            let name = wide_to_string(&desc.DeviceName);
+            let w = (desc.DesktopCoordinates.right - desc.DesktopCoordinates.left).max(2) as u32;
+            let h = (desc.DesktopCoordinates.bottom - desc.DesktopCoordinates.top).max(2) as u32;
+            if !name.eq_ignore_ascii_case(&self.output_name) || (w, h) != (self.src_width, self.src_height) {
+                anyhow::bail!(
+                    "captured output changed ({} {}x{} -> {name} {w}x{h}); pipeline must be rebuilt",
+                    self.output_name,
+                    self.src_width,
+                    self.src_height
+                );
+            }
             let dup = Self::duplicate_output_for(&output, &self.d3d_device)?;
             self.duplication = Some(dup);
             debug!("re-acquired DXGI OutputDuplication");
@@ -268,7 +307,11 @@ impl DxgiDuplicator {
                 Err(e) if e.code() == DXGI_ERROR_ACCESS_LOST => {
                     warn!("DXGI_ERROR_ACCESS_LOST — re-acquiring duplication");
                     drop(dup);
-                    let _ = self.reacquire();
+                    if let Err(e) = self.reacquire() {
+                        if e.to_string().contains("pipeline must be rebuilt") {
+                            return Err(e);
+                        }
+                    }
                     return Ok(CaptureEvent::Timeout);
                 }
                 Err(e) => return Err(e.into()),
@@ -514,4 +557,9 @@ mod tests {
             }
         }
     }
+}
+
+fn wide_to_string(buf: &[u16]) -> String {
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    String::from_utf16_lossy(&buf[..end])
 }

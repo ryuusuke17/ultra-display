@@ -31,6 +31,8 @@ ArchitecturesInstallIn64BitMode={#Arch64Mode}
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+SetupIconFile=..\..\windows\crates\ultra-desktop\assets\ultra.ico
+UninstallDisplayIcon={app}\{#AppExeName}
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\..\dist
@@ -42,7 +44,7 @@ Name: "english"; MessagesFile: "compiler:Default.isl"
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"
 Name: "autostart"; Description: "Launch Ultra Display automatically when Windows starts"; GroupDescription: "Startup:"
-Name: "firewall"; Description: "Allow Ultra Display through Windows Firewall (UDP 48789-48795, TCP 48790-48795)"; GroupDescription: "Networking:"
+Name: "firewall"; Description: "Allow Ultra Display through Windows Firewall (UDP 48789-48800, TCP 48790-48800)"; GroupDescription: "Networking:"
 Name: "installvdd"; Description: "Install optional Virtual Display Driver for Extend Mode (not needed for Mirror Mode or HDMI dummy plug)"; GroupDescription: "Optional Driver:"; Flags: unchecked
 
 [Files]
@@ -60,8 +62,8 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "UltraDisplay"; ValueData: """{app}\{#AppExeName}"""; Flags: uninsdeletevalue; Tasks: autostart
 
 [Run]
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Ultra Display UDP"" dir=in action=allow protocol=UDP localport=48789-48795"; Flags: runhidden; Tasks: firewall
-Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Ultra Display ADB TCP"" dir=in action=allow protocol=TCP localport=48790-48795"; Flags: runhidden; Tasks: firewall
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Ultra Display UDP"" dir=in action=allow protocol=UDP localport=48789-48800"; Flags: runhidden; Tasks: firewall
+Filename: "netsh"; Parameters: "advfirewall firewall add rule name=""Ultra Display ADB TCP"" dir=in action=allow protocol=TCP localport=48790-48800"; Flags: runhidden; Tasks: firewall
 Filename: "{app}\vdd\install_vdd.bat"; Parameters: "-Quiet"; StatusMsg: "Installing optional Virtual Display Driver..."; Flags: waituntilterminated; Tasks: installvdd
 Filename: "{app}\{#AppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(AppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
 

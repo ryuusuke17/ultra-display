@@ -139,18 +139,24 @@ class LowLatencyDecoder(
         synchronized(feedLock) {
             val mc = codec ?: return
             val isIdr = (frame.flags and UltraProtocol.FLAG_IDR) != 0
-            if (lastSubmittedFrameId >= 0L && frame.frameId > lastSubmittedFrameId + 1L) {
+            if (lastSubmittedFrameId >= 0L && frame.frameId > lastSubmittedFrameId + 1L && !isIdr) {
+                // A frame was lost (Wi-Fi): later frames reference it, so decoding them would smear
+                // the picture until the next keyframe. Wait for a fresh keyframe instead.
                 Log.w(
                     "UltraDisplay",
-                    "Frame gap detected before decoder: prev=$lastSubmittedFrameId next=${frame.frameId}"
+                    "Frame gap detected before decoder: prev=$lastSubmittedFrameId next=${frame.frameId}; requesting keyframe"
                 )
+                if (!awaitingIdr) {
+                    awaitingIdr = true
+                    lastIdrRequestMs = 0L
+                }
             }
             lastSubmittedFrameId = frame.frameId
 
             if (awaitingIdr) {
                 if (!isIdr) {
                     val nowMs = System.currentTimeMillis()
-                    if (nowMs - lastIdrRequestMs >= 250L) {
+                    if (nowMs - lastIdrRequestMs >= 300L) {
                         lastIdrRequestMs = nowMs
                         onRequestIdr()
                     }

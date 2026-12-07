@@ -4,12 +4,49 @@ use anyhow::Context;
 use std::io::{Read, Write};
 use std::net::{IpAddr, SocketAddr, TcpListener, UdpSocket};
 use std::os::windows::io::AsRawSocket;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tracing::{debug, info, warn};
-use windows::Win32::Networking::WinSock::{setsockopt, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF};
+use windows::Win32::Networking::WinSock::{
+    setsockopt, WSAIoctl, SIO_UDP_CONNRESET, SOCKET, SOL_SOCKET, SO_RCVBUF, SO_SNDBUF,
+};
+
+/// A Wi-Fi tablet that sends nothing (no feedback, no ping) for this long is treated as gone,
+/// the same as a closed USB connection. The client sends feedback every 50 ms and a ping every
+/// 250 ms while streaming.
+pub const UDP_PEER_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Last time each UDP address sent us a packet (shared with the receive thread).
+type UdpLastSeen = Arc<Mutex<HashMap<SocketAddr, Instant>>>;
+
+/// Windows reports an ICMP "port unreachable" (sent by a tablet whose app closed its socket) as
+/// WSAECONNRESET on the *next* recvfrom of the shared UDP socket. Left on, that error used to end
+/// the receive thread, so the PC stopped hearing Wi-Fi tablets until Ultra Display restarted.
+/// Turning the behaviour off is the documented fix (SIO_UDP_CONNRESET = FALSE).
+fn disable_udp_connreset(sock: &UdpSocket) {
+    unsafe {
+        let raw = SOCKET(sock.as_raw_socket() as usize);
+        let off: u32 = 0;
+        let mut returned: u32 = 0;
+        let rc = WSAIoctl(
+            raw,
+            SIO_UDP_CONNRESET,
+            Some(&off as *const u32 as *const core::ffi::c_void),
+            std::mem::size_of::<u32>() as u32,
+            None,
+            0,
+            &mut returned,
+            None,
+            None,
+        );
+        if rc != 0 {
+            warn!("could not turn off UDP connection-reset reports; relying on the receive loop to skip them");
+        }
+    }
+}
 use ultra_proto::abr::{compute_pacing_schedule_us, LinkTransportKind};
 use ultra_proto::crypto::{decrypt_packet_payload, encrypt_packet_in_place, SessionCipher};
 use ultra_proto::fec::{encode_frame_single_shard, encode_frame_to_packets};
@@ -87,6 +124,11 @@ pub struct NetServer {
     seq_counter: u32,
     qos: QosFlowGuard,
     pacer: MicroPacer,
+    udp_last_seen: UdpLastSeen,
+    /// When the current peer became active (a fresh peer gets the full timeout).
+    peer_since: Instant,
+    /// The timeout disconnect for the current UDP peer was already reported.
+    peer_timeout_reported: AtomicBool,
 }
 
 impl NetServer {
@@ -108,6 +150,7 @@ impl NetServer {
     pub fn bind(port: u16) -> anyhow::Result<Self> {
         let udp_sock = UdpSocket::bind(format!("0.0.0.0:{port}"))
             .with_context(|| format!("failed to bind UDP {port}"))?;
+        disable_udp_connreset(&udp_sock);
         let _ = udp_sock.set_nonblocking(true);
         unsafe {
             let raw = SOCKET(udp_sock.as_raw_socket() as usize);
@@ -131,13 +174,22 @@ impl NetServer {
         let _ = udp_reader.set_read_timeout(Some(Duration::from_millis(50)));
         let udp_ev_tx = ev_tx.clone();
         let udp_cipher = cipher.clone();
+        let udp_last_seen: UdpLastSeen = Arc::new(Mutex::new(HashMap::new()));
+        let rx_last_seen = udp_last_seen.clone();
         std::thread::Builder::new()
             .name("ultra-udp-rx".into())
             .spawn(move || {
                 let mut buf = [0u8; 4096];
+                let mut logged_reset = false;
                 loop {
                     match udp_reader.recv_from(&mut buf) {
                         Ok((len, src)) => {
+                            if let Ok(mut seen) = rx_last_seen.lock() {
+                                if seen.len() > 256 {
+                                    seen.clear();
+                                }
+                                seen.insert(src, Instant::now());
+                            }
                             Self::dispatch_packet(
                                 &buf[..len],
                                 ClientTarget::Udp(src),
@@ -153,7 +205,27 @@ impl NetServer {
                         {
                             continue;
                         }
-                        Err(_) => break,
+                        // A closed tablet socket bounced a packet back (see disable_udp_connreset).
+                        // Never let it stop the PC from listening.
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::ConnectionAborted
+                                    | std::io::ErrorKind::ConnectionRefused
+                            ) =>
+                        {
+                            if !logged_reset {
+                                logged_reset = true;
+                                debug!(err = %e, "UDP receive reported a reset from a closed client; ignoring");
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            warn!(err = %e, "UDP receive error; retrying");
+                            std::thread::sleep(Duration::from_millis(20));
+                            continue;
+                        }
                     }
                 }
             })?;
@@ -181,6 +253,9 @@ impl NetServer {
             seq_counter: 1,
             qos: QosFlowGuard::new(),
             pacer: MicroPacer::new(),
+            udp_last_seen,
+            peer_since: Instant::now(),
+            peer_timeout_reported: AtomicBool::new(false),
         })
     }
 
@@ -410,7 +485,34 @@ impl NetServer {
     }
 
     pub fn try_recv_event(&self) -> Option<InboundEvent> {
-        self.rx_events.try_recv().ok()
+        if let Ok(ev) = self.rx_events.try_recv() {
+            return Some(ev);
+        }
+        self.check_udp_peer_timeout()
+    }
+
+    /// Reports a silent Wi-Fi tablet as disconnected (once), so the session tears down just like
+    /// a closed USB connection instead of streaming into the air forever.
+    fn check_udp_peer_timeout(&self) -> Option<InboundEvent> {
+        let Some(ClientTarget::Udp(addr)) = self.active_peer.as_ref() else {
+            return None;
+        };
+        if self.peer_timeout_reported.load(Ordering::Relaxed) {
+            return None;
+        }
+        let last = self
+            .udp_last_seen
+            .lock()
+            .ok()
+            .and_then(|m| m.get(addr).copied())
+            .map(|t| t.max(self.peer_since))
+            .unwrap_or(self.peer_since);
+        if last.elapsed() < UDP_PEER_TIMEOUT {
+            return None;
+        }
+        self.peer_timeout_reported.store(true, Ordering::Relaxed);
+        info!(%addr, "Wi-Fi client went silent; ending its session");
+        Some(InboundEvent::Disconnected(ClientTarget::Udp(*addr)))
     }
 
     pub fn set_session_cipher(&mut self, cipher: Option<Arc<SessionCipher>>) {
@@ -427,6 +529,8 @@ impl NetServer {
         };
         self.active_peer_is_usb_tether = peer.as_ref().map(|p| p.is_usb_tether()).unwrap_or(false);
         self.active_peer = peer;
+        self.peer_since = Instant::now();
+        self.peer_timeout_reported.store(false, Ordering::Relaxed);
         qos_ok
     }
 

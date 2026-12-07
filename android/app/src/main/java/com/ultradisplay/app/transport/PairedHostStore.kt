@@ -55,10 +55,34 @@ class PairedHostStore(context: Context) {
     }
 
     fun save(host: SavedHost) {
-        val current = loadAll().filterNot { it.key == host.key || (host.ip.isNotBlank() && it.ip == host.ip) }
+        val current = loadAll().filterNot {
+            it.key == host.key ||
+                (host.ip.isNotBlank() && it.ip == host.ip) ||
+                // Same PC under a new address (the router gave it a different IP).
+                (isRealName(host.hostName) && it.hostName == host.hostName)
+        }
         val updated = listOf(host) + current
         writeList(updated.take(12))
     }
+
+    /**
+     * A PC we saved has shown up at a new address (seen by discovery): point the saved entry
+     * at it, so "Recent PCs" never keeps an address that no longer works.
+     */
+    fun refreshAddress(hostName: String, ip: String, port: Int) {
+        if (!isRealName(hostName)) return
+        val all = loadAll()
+        val idx = all.indexOfFirst { it.hostName == hostName }
+        if (idx < 0) return
+        val old = all[idx]
+        if (old.ip == ip && old.port == port) return
+        val updated = all.toMutableList().apply {
+            set(idx, old.copy(ip = ip, port = port))
+        }.distinctBy { it.ip }
+        writeList(updated)
+    }
+
+    private fun isRealName(name: String): Boolean = name.isNotBlank() && name != "Windows PC"
 
     fun remove(key: String) {
         writeList(loadAll().filterNot { it.key == key || it.ip == key })

@@ -1,355 +1,167 @@
 package com.ultradisplay.app.ui
 
-import android.content.Context
 import android.content.Intent
 import android.provider.Settings
-import androidx.compose.foundation.background
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.systemBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Computer
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.History
+import androidx.compose.material.icons.rounded.Keyboard
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Usb
+import androidx.compose.material.icons.rounded.Wifi
+import androidx.compose.material.icons.rounded.WifiTethering
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.Card
-import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.FilterChip
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.Slider
-import androidx.compose.material3.Switch
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.ultradisplay.app.input.InputController
-import com.ultradisplay.app.input.StylusMath
 import com.ultradisplay.app.protocol.UltraProtocol
 import com.ultradisplay.app.transport.DiscoveredHost
 import com.ultradisplay.app.transport.LinkKind
 import com.ultradisplay.app.transport.PairedHostStore
 import com.ultradisplay.app.transport.SavedHost
+import com.ultradisplay.app.ui.theme.ThemeChoice
+import com.ultradisplay.app.ui.theme.UltraTheme
+import kotlinx.coroutines.delay
 
-data class StreamLaunchConfig(
-    val hostIp: String,
-    val port: Int,
-    val useAdbTcp: Boolean,
-    val targetFps: Int,
-    val maxBitrateKbps: Int,
-    val preferHevc: Boolean,
-    val showHud: Boolean,
-    val hardwareCursor: Boolean,
-    val pressureCurve: StylusMath.PressureCurve,
-    val palmRejection: InputController.PalmRejectionMode,
-    val sideButton: InputController.SideButtonAction,
-    val touchMode: InputController.TouchInputMode,
-    val displayMode: String,
-    val extendPosition: String,
-    val pairingPin: String,
-    val hostPubKeyB64: String,
-    val rawLan: Boolean,
-    val hostName: String
-)
+private enum class Screen { CONNECT, SETTINGS }
 
+/**
+ * App root: the Connect screen, with Settings one tap away. Settings are saved as soon as
+ * they change and apply to the next connection.
+ */
 @Composable
 fun HomeScreen(
     hosts: List<DiscoveredHost>,
     suppressAutoConnect: Boolean = false,
+    savedHostsVersion: Int = 0,
     onResetAutoConnectSuppress: () -> Unit = {},
+    onThemeChange: (ThemeChoice) -> Unit = {},
     onConnect: (StreamLaunchConfig) -> Unit
 ) {
-    val config = LocalConfiguration.current
-    val isTablet = config.screenWidthDp >= 600
     val context = LocalContext.current
-    val prefs = remember(context) {
-        context.getSharedPreferences("ultra_display_prefs", Context.MODE_PRIVATE)
+    val isTablet = LocalConfiguration.current.smallestScreenWidthDp >= 600
+    var settings by remember { mutableStateOf(AppPrefs.load(context, isTablet)) }
+    val update: (UserSettings) -> Unit = { s ->
+        if (s.theme != settings.theme) onThemeChange(s.theme)
+        settings = s
+        AppPrefs.save(context, s)
     }
-    val pairedStore = remember(context) { PairedHostStore(context) }
-    val savedHosts = remember { pairedStore.loadAll().filter { it.ip != "127.0.0.1" } }
+    // The stream screen can change settings too (e.g. the touch mode), so reload after each session.
+    LaunchedEffect(savedHostsVersion) { settings = AppPrefs.load(context, isTablet) }
+    var screen by rememberSaveable { mutableStateOf(Screen.CONNECT) }
 
-    var manualIp by remember { mutableStateOf(savedHosts.firstOrNull()?.ip ?: "192.168.1.100") }
-    var manualPortText by remember {
-        mutableStateOf((savedHosts.firstOrNull()?.port ?: UltraProtocol.DEFAULT_PORT).toString())
-    }
-    var autoConnectUsb by remember { mutableStateOf(prefs.getBoolean("auto_connect_usb", true)) }
-
-    var displayMode by remember { mutableStateOf(prefs.getString("display_mode", "mirror") ?: "mirror") }
-    var extendPosition by remember { mutableStateOf(prefs.getString("extend_position", "right") ?: "right") }
-    var targetFps by remember { mutableIntStateOf(prefs.getInt("target_fps", 120)) }
-    var bitrateMbps by remember { mutableFloatStateOf(prefs.getFloat("bitrate_mbps", 40f)) }
-    var preferHevc by remember { mutableStateOf(prefs.getBoolean("prefer_hevc", true)) }
-    var showHud by remember { mutableStateOf(prefs.getBoolean("show_hud", true)) }
-    var hardwareCursor by remember { mutableStateOf(prefs.getBoolean("hardware_cursor", true)) }
-    var pressureCurve by remember { mutableStateOf(StylusMath.PressureCurve.LINEAR) }
-    var palmRejection by remember { mutableStateOf(InputController.PalmRejectionMode.SMART) }
-    var sideButton by remember { mutableStateOf(InputController.SideButtonAction.BARREL) }
-    var touchMode by remember {
-        mutableStateOf(
-            if (isTablet) InputController.TouchInputMode.DIRECT else InputController.TouchInputMode.TRACKPAD
+    val configFor: (ip: String, port: Int, adb: Boolean, name: String) -> StreamLaunchConfig = { ip, port, adb, name ->
+        StreamLaunchConfig(
+            hostIp = ip,
+            port = port,
+            useAdbTcp = adb,
+            targetFps = settings.targetFps,
+            maxBitrateKbps = settings.bitrateMbps * 1000,
+            preferHevc = settings.preferHevc,
+            showHud = settings.showHud,
+            hardwareCursor = settings.hardwareCursor,
+            pressureCurve = settings.pressureCurve,
+            palmRejection = settings.palmRejection,
+            sideButton = settings.sideButton,
+            touchMode = settings.touchMode,
+            displayMode = settings.displayMode,
+            extendPosition = settings.extendPosition,
+            pairingPin = "",
+            hostPubKeyB64 = "",
+            rawLan = true,
+            hostName = name,
+            resolution = settings.resolution
         )
     }
-    var autoConnectDispatched by remember { mutableStateOf(false) }
-
-    val launchFromHost: (DiscoveredHost) -> Unit = { host ->
-        val isUsbAdb = host.linkKind == LinkKind.USB_ADB
-        onConnect(
-            StreamLaunchConfig(
-                hostIp = host.ip,
-                port = host.port,
-                useAdbTcp = isUsbAdb,
-                targetFps = targetFps,
-                maxBitrateKbps = (bitrateMbps * 1000).toInt(),
-                preferHevc = preferHevc,
-                showHud = showHud,
-                hardwareCursor = hardwareCursor,
-                pressureCurve = pressureCurve,
-                palmRejection = palmRejection,
-                sideButton = sideButton,
-                touchMode = touchMode,
-                displayMode = displayMode,
-                extendPosition = extendPosition,
-                pairingPin = "",
-                hostPubKeyB64 = "",
-                rawLan = true,
-                hostName = host.hostName
-            )
-        )
+    val connectHost: (DiscoveredHost) -> Unit = { h ->
+        onConnect(configFor(h.ip, h.port, h.linkKind == LinkKind.USB_ADB, h.hostName))
     }
 
+    // Auto-connect once per USB attach; leaving the stream screen suppresses it until the cable is replugged.
     val usbHost = hosts.firstOrNull { it.linkKind == LinkKind.USB_ADB }
-    LaunchedEffect(usbHost?.id, autoConnectUsb, suppressAutoConnect) {
+    var autoConnectDispatched by remember { mutableStateOf(false) }
+    LaunchedEffect(usbHost?.id, settings.autoConnectUsb, suppressAutoConnect) {
         if (usbHost == null) {
             autoConnectDispatched = false
             onResetAutoConnectSuppress()
         } else if (suppressAutoConnect) {
             autoConnectDispatched = false
-        } else if (autoConnectUsb && !autoConnectDispatched) {
+        } else if (settings.autoConnectUsb && !autoConnectDispatched) {
             autoConnectDispatched = true
-            launchFromHost(usbHost)
+            connectHost(usbHost)
         }
     }
 
-    val launchManual: () -> Unit = {
-        val ipTrim = manualIp.trim()
-        val matchedHost = hosts.firstOrNull { it.ip == ipTrim }
-        val saved = savedHosts.firstOrNull { it.ip == ipTrim }
-        val parsedPort = manualPortText.toIntOrNull()?.takeIf { it in 1..65535 }
-            ?: matchedHost?.port
-            ?: saved?.port
-            ?: UltraProtocol.DEFAULT_PORT
-        val effectivePort = if (matchedHost != null && parsedPort == UltraProtocol.DEFAULT_PORT) {
-            matchedHost.port
-        } else {
-            parsedPort
-        }
-        onConnect(
-            StreamLaunchConfig(
-                hostIp = ipTrim,
-                port = effectivePort,
-                useAdbTcp = false,
-                targetFps = targetFps,
-                maxBitrateKbps = (bitrateMbps * 1000).toInt(),
-                preferHevc = preferHevc,
-                showHud = showHud,
-                hardwareCursor = hardwareCursor,
-                pressureCurve = pressureCurve,
-                palmRejection = palmRejection,
-                sideButton = sideButton,
-                touchMode = touchMode,
-                displayMode = displayMode,
-                extendPosition = extendPosition,
-                pairingPin = "",
-                hostPubKeyB64 = "",
-                rawLan = true,
-                hostName = matchedHost?.hostName ?: saved?.hostName ?: ipTrim
+    Surface(Modifier.fillMaxSize(), color = MaterialTheme.colorScheme.background) {
+        when (screen) {
+            Screen.CONNECT -> ConnectScreen(
+                hosts = hosts,
+                settings = settings,
+                savedHostsVersion = savedHostsVersion,
+                onSettingsChange = update,
+                onOpenSettings = { screen = Screen.SETTINGS },
+                onConnectHost = connectHost,
+                onConnectAddress = { ip, port, name -> onConnect(configFor(ip, port, false, name)) }
             )
-        )
-    }
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(Color(0xFF0E1117))
-            .systemBarsPadding()
-            .padding(16.dp)
-    ) {
-        if (isTablet) {
-            Row(
-                modifier = Modifier.fillMaxSize(),
-                horizontalArrangement = Arrangement.spacedBy(16.dp)
-            ) {
-                Column(
-                    modifier = Modifier
-                        .weight(1.05f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState()),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    HeaderSection(isTablet = true)
-                    HostListSection(
-                        hosts = hosts,
-                        manualIp = manualIp,
-                        onManualIpChange = { manualIp = it },
-                        manualPortText = manualPortText,
-                        onManualPortChange = { v -> manualPortText = v.filter { it.isDigit() }.take(5) },
-                        autoConnectUsb = autoConnectUsb,
-                        onAutoConnectUsbChange = { v ->
-                            autoConnectUsb = v
-                            prefs.edit().putBoolean("auto_connect_usb", v).apply()
-                        },
-                        onConnectHost = launchFromHost,
-                        onConnectManual = launchManual,
-                        onOpenTetherSettings = {
-                            context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
-                        }
-                    )
-                }
-                Column(
-                    modifier = Modifier
-                        .weight(0.95f)
-                        .fillMaxHeight()
-                        .verticalScroll(rememberScrollState())
-                ) {
-                    TuningSection(
-                        displayMode = displayMode,
-                        onDisplayModeChange = { v ->
-                            displayMode = v
-                            prefs.edit().putString("display_mode", v).apply()
-                        },
-                        extendPosition = extendPosition,
-                        onExtendPositionChange = { v ->
-                            extendPosition = v
-                            prefs.edit().putString("extend_position", v).apply()
-                        },
-                        targetFps = targetFps,
-                        onFpsChange = { v ->
-                            targetFps = v
-                            prefs.edit().putInt("target_fps", v).apply()
-                        },
-                        bitrateMbps = bitrateMbps,
-                        onBitrateChange = { v ->
-                            bitrateMbps = v
-                            prefs.edit().putFloat("bitrate_mbps", v).apply()
-                        },
-                        preferHevc = preferHevc,
-                        onHevcChange = { v ->
-                            preferHevc = v
-                            prefs.edit().putBoolean("prefer_hevc", v).apply()
-                        },
-                        showHud = showHud,
-                        onHudChange = { v ->
-                            showHud = v
-                            prefs.edit().putBoolean("show_hud", v).apply()
-                        },
-                        hardwareCursor = hardwareCursor,
-                        onCursorChange = { v ->
-                            hardwareCursor = v
-                            prefs.edit().putBoolean("hardware_cursor", v).apply()
-                        },
-                        pressureCurve = pressureCurve,
-                        onPressureCurveChange = { pressureCurve = it },
-                        palmRejection = palmRejection,
-                        onPalmRejectionChange = { palmRejection = it },
-                        sideButton = sideButton,
-                        onSideButtonChange = { sideButton = it },
-                        touchMode = touchMode,
-                        onTouchModeChange = { touchMode = it }
-                    )
-                }
-            }
-        } else {
-            Column(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .verticalScroll(rememberScrollState()),
-                verticalArrangement = Arrangement.spacedBy(12.dp)
-            ) {
-                HeaderSection(isTablet = false)
-                HostListSection(
-                    hosts = hosts,
-                    manualIp = manualIp,
-                    onManualIpChange = { manualIp = it },
-                    manualPortText = manualPortText,
-                    onManualPortChange = { v -> manualPortText = v.filter { it.isDigit() }.take(5) },
-                    autoConnectUsb = autoConnectUsb,
-                    onAutoConnectUsbChange = { v ->
-                        autoConnectUsb = v
-                        prefs.edit().putBoolean("auto_connect_usb", v).apply()
-                    },
-                    onConnectHost = launchFromHost,
-                    onConnectManual = launchManual,
-                    onOpenTetherSettings = {
-                        context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS))
-                    }
-                )
-                TuningSection(
-                    displayMode = displayMode,
-                    onDisplayModeChange = { v ->
-                        displayMode = v
-                        prefs.edit().putString("display_mode", v).apply()
-                    },
-                    extendPosition = extendPosition,
-                    onExtendPositionChange = { v ->
-                        extendPosition = v
-                        prefs.edit().putString("extend_position", v).apply()
-                    },
-                    targetFps = targetFps,
-                    onFpsChange = { v ->
-                        targetFps = v
-                        prefs.edit().putInt("target_fps", v).apply()
-                    },
-                    bitrateMbps = bitrateMbps,
-                    onBitrateChange = { v ->
-                        bitrateMbps = v
-                        prefs.edit().putFloat("bitrate_mbps", v).apply()
-                    },
-                    preferHevc = preferHevc,
-                    onHevcChange = { v ->
-                        preferHevc = v
-                        prefs.edit().putBoolean("prefer_hevc", v).apply()
-                    },
-                    showHud = showHud,
-                    onHudChange = { v ->
-                        showHud = v
-                        prefs.edit().putBoolean("show_hud", v).apply()
-                    },
-                    hardwareCursor = hardwareCursor,
-                    onCursorChange = { v ->
-                        hardwareCursor = v
-                        prefs.edit().putBoolean("hardware_cursor", v).apply()
-                    },
-                    pressureCurve = pressureCurve,
-                    onPressureCurveChange = { pressureCurve = it },
-                    palmRejection = palmRejection,
-                    onPalmRejectionChange = { palmRejection = it },
-                    sideButton = sideButton,
-                    onSideButtonChange = { sideButton = it },
-                    touchMode = touchMode,
-                    onTouchModeChange = { touchMode = it }
+            Screen.SETTINGS -> {
+                BackHandler { screen = Screen.CONNECT }
+                SettingsScreen(
+                    settings = settings,
+                    isTablet = isTablet,
+                    onChange = update,
+                    onBack = { screen = Screen.CONNECT }
                 )
             }
         }
@@ -357,316 +169,375 @@ fun HomeScreen(
 }
 
 @Composable
-private fun HeaderSection(isTablet: Boolean) {
-    Column {
-        Text(
-            text = "Ultra Display",
-            style = MaterialTheme.typography.headlineMedium,
-            color = Color.White,
-            fontWeight = FontWeight.Bold
-        )
-        Text(
-            text = if (isTablet) {
-                "Tablet Second Display & Windows Ink Canvas"
-            } else {
-                "Mobile Second Display & Trackpad"
-            },
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color(0xFF9BA3B4)
-        )
-    }
-}
-
-@Composable
-private fun HostListSection(
+private fun ConnectScreen(
     hosts: List<DiscoveredHost>,
-    manualIp: String,
-    onManualIpChange: (String) -> Unit,
-    manualPortText: String,
-    onManualPortChange: (String) -> Unit,
-    autoConnectUsb: Boolean,
-    onAutoConnectUsbChange: (Boolean) -> Unit,
+    settings: UserSettings,
+    savedHostsVersion: Int,
+    onSettingsChange: (UserSettings) -> Unit,
+    onOpenSettings: () -> Unit,
     onConnectHost: (DiscoveredHost) -> Unit,
-    onConnectManual: () -> Unit,
-    onOpenTetherSettings: () -> Unit
+    onConnectAddress: (ip: String, port: Int, name: String) -> Unit
 ) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF171C26)),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Available PCs", color = Color.White, fontWeight = FontWeight.SemiBold)
-            if (hosts.isEmpty()) {
-                Text(
-                    "Scanning Wi-Fi, Hotspot, USB Tether, and USB Cable...",
-                    color = Color(0xFF9BA3B4),
-                    style = MaterialTheme.typography.bodySmall
-                )
-            } else {
-                LazyColumn(
-                    modifier = Modifier.height(170.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    items(hosts, key = { it.id }) { host ->
-                        val isUsbAdb = host.linkKind == LinkKind.USB_ADB
-                        val badges = buildList {
-                            add(host.linkKind.label)
-                            if (isUsbAdb) {
-                                if (autoConnectUsb) add("Auto")
-                            } else {
-                                add("Direct")
-                                if (host.vddInstalled) add("VDD Ready")
-                            }
-                        }.joinToString(" • ")
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Color(0xFF212836), RoundedCornerShape(12.dp))
-                                .clickable { onConnectHost(host) }
-                                .padding(12.dp),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(host.hostName, color = Color.White, fontWeight = FontWeight.Medium)
-                                Text(
-                                    "$badges  (${host.ip}:${host.port})",
-                                    color = Color(0xFF6EC1E4),
-                                    style = MaterialTheme.typography.bodySmall
-                                )
-                                if (!isUsbAdb && host.vddBlocked) {
-                                    Text(
-                                        "Extend blocked (ARM64 Secure Boot)",
-                                        color = Color(0xFFE6A23C),
-                                        style = MaterialTheme.typography.bodySmall
-                                    )
-                                }
-                            }
-                            Spacer(Modifier.height(4.dp))
-                            Button(onClick = { onConnectHost(host) }) {
-                                Text("Connect")
-                            }
-                        }
-                    }
-                }
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                OutlinedTextField(
-                    value = manualIp,
-                    onValueChange = onManualIpChange,
-                    label = { Text("Manual PC IP") },
-                    singleLine = true,
-                    modifier = Modifier.weight(0.68f)
-                )
-                OutlinedTextField(
-                    value = manualPortText,
-                    onValueChange = onManualPortChange,
-                    label = { Text("Port") },
-                    singleLine = true,
-                    modifier = Modifier.weight(0.32f)
-                )
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Auto-Connect USB Cable", color = Color.White)
-                Switch(checked = autoConnectUsb, onCheckedChange = onAutoConnectUsbChange)
-            }
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Button(onClick = onConnectManual, modifier = Modifier.weight(1f)) {
-                    Text("Connect IP")
-                }
-                OutlinedButton(onClick = onOpenTetherSettings, modifier = Modifier.weight(1f)) {
-                    Text("USB Tethering")
-                }
-            }
-        }
+    val context = LocalContext.current
+    val store = remember(context) { PairedHostStore(context) }
+    var savedVersion by remember { mutableStateOf(0) }
+    val saved = remember(savedHostsVersion, savedVersion) {
+        store.loadAll().filter { it.ip.isNotBlank() && it.ip != "127.0.0.1" }
     }
-}
+    // Saved PCs that are not already in the discovered list.
+    // (A PC found under its saved name but a new address counts as found.)
+    val offlineSaved = saved.filter { s -> hosts.none { it.ip == s.ip || it.hostName == s.hostName } }
+    var showIpDialog by rememberSaveable { mutableStateOf(false) }
+    var forgetTarget by remember { mutableStateOf<SavedHost?>(null) }
 
-@Composable
-private fun TuningSection(
-    displayMode: String,
-    onDisplayModeChange: (String) -> Unit,
-    extendPosition: String,
-    onExtendPositionChange: (String) -> Unit,
-    targetFps: Int,
-    onFpsChange: (Int) -> Unit,
-    bitrateMbps: Float,
-    onBitrateChange: (Float) -> Unit,
-    preferHevc: Boolean,
-    onHevcChange: (Boolean) -> Unit,
-    showHud: Boolean,
-    onHudChange: (Boolean) -> Unit,
-    hardwareCursor: Boolean,
-    onCursorChange: (Boolean) -> Unit,
-    pressureCurve: StylusMath.PressureCurve,
-    onPressureCurveChange: (StylusMath.PressureCurve) -> Unit,
-    palmRejection: InputController.PalmRejectionMode,
-    onPalmRejectionChange: (InputController.PalmRejectionMode) -> Unit,
-    sideButton: InputController.SideButtonAction,
-    onSideButtonChange: (InputController.SideButtonAction) -> Unit,
-    touchMode: InputController.TouchInputMode,
-    onTouchModeChange: (InputController.TouchInputMode) -> Unit
-) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = Color(0xFF171C26)),
-        shape = RoundedCornerShape(16.dp),
-        modifier = Modifier.fillMaxWidth()
-    ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-            Text("Display Mode & Low-Latency Settings", color = Color.White, fontWeight = FontWeight.SemiBold)
-
-            Text("Display Mode", color = Color(0xFF9BA3B4), style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf("mirror" to "Mirror", "extend" to "Extend").forEach { (mode, label) ->
-                    FilterChip(
-                        selected = displayMode == mode,
-                        onClick = { onDisplayModeChange(mode) },
-                        label = { Text(label) }
-                    )
-                }
-            }
-
-            if (displayMode == "extend") {
-                Text("Extend Position", color = Color(0xFF9BA3B4), style = MaterialTheme.typography.bodySmall)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(
-                        "right" to "Right",
-                        "left" to "Left",
-                        "above" to "Above",
-                        "below" to "Below"
-                    ).forEach { (pos, label) ->
-                        FilterChip(
-                            selected = extendPosition == pos,
-                            onClick = { onExtendPositionChange(pos) },
-                            label = { Text(label) }
+    Box(Modifier.fillMaxSize().systemBarsPadding(), contentAlignment = Alignment.TopCenter) {
+        LazyColumn(
+            modifier = Modifier.widthIn(max = 760.dp).fillMaxSize(),
+            contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            item {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    BrandMark(44.dp)
+                    Spacer(Modifier.width(12.dp))
+                    Column(Modifier.weight(1f)) {
+                        Text("Ultra Display", style = MaterialTheme.typography.headlineSmall)
+                        Text(
+                            "Use this device as a screen for your PC",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
+                    IconButton(onClick = onOpenSettings, modifier = Modifier.size(48.dp)) {
+                        Icon(Icons.Rounded.Settings, contentDescription = "Settings")
+                    }
                 }
             }
 
-            Text("Target Refresh Rate", color = Color(0xFF9BA3B4), style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(60, 90, 120).forEach { fps ->
-                    FilterChip(
-                        selected = targetFps == fps,
-                        onClick = { onFpsChange(fps) },
-                        label = { Text("$fps Hz") }
+            item { SetupSummary(settings, onOpenSettings) }
+
+            item { SectionLabel("Nearby PCs") }
+            if (hosts.isEmpty()) {
+                item { ScanningCard() }
+            } else {
+                items(hosts, key = { it.id }) { host ->
+                    HostCard(host, autoConnect = settings.autoConnectUsb, onConnect = { onConnectHost(host) })
+                }
+            }
+
+            item {
+                SectionCard {
+                    SwitchRow(
+                        title = "Connect automatically over USB",
+                        detail = "Starts as soon as a USB cable to the PC is plugged in",
+                        checked = settings.autoConnectUsb,
+                        onChange = { onSettingsChange(settings.copy(autoConnectUsb = it)) }
+                    )
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedButton(onClick = { showIpDialog = true }, modifier = Modifier.weight(1f).heightIn(min = 48.dp)) {
+                            Icon(Icons.Rounded.Keyboard, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Enter PC address")
+                        }
+                        OutlinedButton(
+                            onClick = { context.startActivity(Intent(Settings.ACTION_WIRELESS_SETTINGS)) },
+                            modifier = Modifier.weight(1f).heightIn(min = 48.dp)
+                        ) {
+                            Icon(Icons.Rounded.WifiTethering, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(Modifier.width(8.dp))
+                            Text("Tethering")
+                        }
+                    }
+                }
+            }
+
+            if (offlineSaved.isNotEmpty()) {
+                item { SectionLabel("Recent PCs") }
+                items(offlineSaved, key = { "saved-" + it.key }) { s ->
+                    SavedHostRow(
+                        host = s,
+                        onConnect = { onConnectAddress(s.ip, s.port, s.hostName) },
+                        onForget = { forgetTarget = s }
                     )
                 }
             }
+            item { Spacer(Modifier.height(24.dp)) }
+        }
+    }
 
-            Text(
-                "Max Bitrate: ${bitrateMbps.toInt()} Mbps",
-                color = Color(0xFF9BA3B4),
-                style = MaterialTheme.typography.bodySmall
-            )
-            Slider(
-                value = bitrateMbps,
-                onValueChange = onBitrateChange,
-                valueRange = 8f..100f
-            )
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Prefer HEVC (H.265)", color = Color.White)
-                Switch(checked = preferHevc, onCheckedChange = onHevcChange)
+    if (showIpDialog) {
+        ConnectByAddressDialog(
+            // Pre-fill the last address but the standard port: a saved fallback port is often stale.
+            initial = saved.firstOrNull()?.copy(port = com.ultradisplay.app.protocol.UltraProtocol.DEFAULT_PORT),
+            onDismiss = { showIpDialog = false },
+            onConnect = { ip, port ->
+                showIpDialog = false
+                val name = hosts.firstOrNull { it.ip == ip }?.hostName
+                    ?: saved.firstOrNull { it.ip == ip }?.hostName
+                    ?: ip
+                onConnectAddress(ip, port, name)
             }
+        )
+    }
+    forgetTarget?.let { target ->
+        AlertDialog(
+            onDismissRequest = { forgetTarget = null },
+            title = { Text("Forget ${target.hostName}?") },
+            text = { Text("It will be removed from Recent PCs. You can connect to it again at any time.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    store.remove(target.key)
+                    savedVersion++
+                    forgetTarget = null
+                }) { Text("Forget") }
+            },
+            dismissButton = { TextButton(onClick = { forgetTarget = null }) { Text("Cancel") } }
+        )
+    }
+}
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Show Live Latency HUD", color = Color.White)
-                Switch(checked = showHud, onCheckedChange = onHudChange)
+/** "Mirror · Smooth (120 Hz)" with a shortcut to Settings, so the next connection holds no surprises. */
+@Composable
+private fun SetupSummary(settings: UserSettings, onOpenSettings: () -> Unit) {
+    val mode = if (settings.displayMode == "extend") {
+        "Second screen, ${positionLabel(settings.extendPosition).lowercase()} of the PC"
+    } else {
+        "Mirror the PC screen"
+    }
+    val quality = QualityPreset.matching(settings.targetFps, settings.bitrateMbps)?.label ?: "Custom"
+    val context = LocalContext.current
+    val size = remember(settings.resolution) {
+        val (w, h) = nativeScreenSize(context)
+        settings.resolution.sizeFor(w, h)
+    }
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.primaryContainer,
+        modifier = Modifier.fillMaxWidth().clickable(onClick = onOpenSettings)
+    ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Column(Modifier.weight(1f)) {
+                Text(
+                    "NEXT CONNECTION",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.75f)
+                )
+                Text(mode, style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onPrimaryContainer)
+                Text(
+                    "$quality · ${size.first}×${size.second} · ${settings.targetFps} Hz · ${settings.bitrateMbps} Mbps",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onPrimaryContainer.copy(alpha = 0.85f)
+                )
             }
+            TextButton(
+                onClick = onOpenSettings,
+                colors = ButtonDefaults.textButtonColors(
+                    contentColor = MaterialTheme.colorScheme.onPrimaryContainer
+                )
+            ) { Text("Change", fontWeight = FontWeight.SemiBold) }
+        }
+    }
+}
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text("Hardware Cursor Overlay (0 ms)", color = Color.White)
-                Switch(checked = hardwareCursor, onCheckedChange = onCursorChange)
+@Composable
+private fun ScanningCard() {
+    var showHelp by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) {
+        delay(8_000)
+        showHelp = true
+    }
+    SectionCard {
+        Text("Looking for PCs…", style = MaterialTheme.typography.titleMedium)
+        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+        Text(
+            "Searching Wi-Fi, hotspot and USB.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        if (showHelp) {
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Text("Not finding your PC?", style = MaterialTheme.typography.titleSmall)
+            HelpStep(1, "Open Ultra Display on your Windows PC.")
+            HelpStep(2, "Connect this device and the PC to the same Wi-Fi network.")
+            HelpStep(3, "Or plug in a USB cable with USB debugging turned on: it connects by itself.")
+            HelpStep(4, "Still nothing? Tap \"Enter PC address\" and type the address shown in the PC app.")
+        }
+    }
+}
+
+@Composable
+private fun HelpStep(n: Int, text: String) {
+    Row(verticalAlignment = Alignment.Top, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Surface(shape = CircleShape, color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.size(22.dp)) {
+            Box(contentAlignment = Alignment.Center) {
+                Text("$n", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSecondaryContainer)
             }
+        }
+        Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f))
+    }
+}
 
-            Text("Stylus Pressure Curve", color = Color(0xFF9BA3B4), style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    StylusMath.PressureCurve.SOFT to "Soft",
-                    StylusMath.PressureCurve.LINEAR to "Linear",
-                    StylusMath.PressureCurve.FIRM to "Firm"
-                ).forEach { (curve, label) ->
-                    FilterChip(
-                        selected = pressureCurve == curve,
-                        onClick = { onPressureCurveChange(curve) },
-                        label = { Text(label) }
+private fun linkIcon(kind: LinkKind): ImageVector = when (kind) {
+    LinkKind.USB_ADB, LinkKind.USB_TETHER -> Icons.Rounded.Usb
+    LinkKind.HOTSPOT -> Icons.Rounded.WifiTethering
+    LinkKind.WIFI_LAN -> Icons.Rounded.Wifi
+}
+
+@Composable
+private fun HostCard(host: DiscoveredHost, autoConnect: Boolean, onConnect: () -> Unit) {
+    val status = UltraTheme.status
+    val isUsb = host.linkKind == LinkKind.USB_ADB
+    Surface(
+        onClick = onConnect,
+        shape = RoundedCornerShape(20.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(Modifier.padding(16.dp), verticalAlignment = Alignment.CenterVertically) {
+            Surface(shape = RoundedCornerShape(14.dp), color = MaterialTheme.colorScheme.secondaryContainer, modifier = Modifier.size(48.dp)) {
+                Box(contentAlignment = Alignment.Center) {
+                    Icon(
+                        linkIcon(host.linkKind),
+                        contentDescription = host.linkKind.label,
+                        tint = MaterialTheme.colorScheme.onSecondaryContainer
                     )
                 }
             }
-
-            Text("Palm Rejection", color = Color(0xFF9BA3B4), style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    InputController.PalmRejectionMode.SMART to "Smart",
-                    InputController.PalmRejectionMode.STYLUS_ONLY to "Stylus Only",
-                    InputController.PalmRejectionMode.OFF to "Off"
-                ).forEach { (mode, label) ->
-                    FilterChip(
-                        selected = palmRejection == mode,
-                        onClick = { onPalmRejectionChange(mode) },
-                        label = { Text(label) }
-                    )
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Text(host.hostName, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    if (isUsb) host.linkKind.label else "${host.linkKind.label} · ${host.ip}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    when {
+                        host.vddBlocked -> StatusChip("Mirror only", status.warn, status.warnContainer)
+                        host.vddInstalled -> StatusChip("Second screen ready", status.ok, status.okContainer)
+                    }
+                    if (isUsb && autoConnect) {
+                        StatusChip("Auto", MaterialTheme.colorScheme.onSecondaryContainer, MaterialTheme.colorScheme.secondaryContainer)
+                    }
                 }
             }
+            Spacer(Modifier.width(8.dp))
+            Button(onClick = onConnect, modifier = Modifier.heightIn(min = 48.dp)) { Text("Connect") }
+        }
+    }
+}
 
-            Text("Stylus Side Button", color = Color(0xFF9BA3B4), style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                listOf(
-                    InputController.SideButtonAction.BARREL to "Barrel",
-                    InputController.SideButtonAction.HOLD_TO_ERASE to "Erase",
-                    InputController.SideButtonAction.RIGHT_CLICK to "Right",
-                    InputController.SideButtonAction.UNDO to "Undo"
-                ).forEach { (act, label) ->
-                    FilterChip(
-                        selected = sideButton == act,
-                        onClick = { onSideButtonChange(act) },
-                        label = { Text(label) }
-                    )
-                }
+@Composable
+private fun SavedHostRow(host: SavedHost, onConnect: () -> Unit, onForget: () -> Unit) {
+    Surface(
+        onClick = onConnect,
+        shape = RoundedCornerShape(16.dp),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Icon(Icons.Rounded.History, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+            Spacer(Modifier.width(14.dp))
+            Column(Modifier.weight(1f)) {
+                Text(host.hostName, style = MaterialTheme.typography.bodyLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(
+                    "${host.ip}:${host.port} · not seen nearby",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
             }
-
-            Text("Default Touch Mode", color = Color(0xFF9BA3B4), style = MaterialTheme.typography.bodySmall)
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                listOf(
-                    InputController.TouchInputMode.DIRECT to "Direct Touch",
-                    InputController.TouchInputMode.TRACKPAD to "Trackpad"
-                ).forEach { (tm, label) ->
-                    FilterChip(
-                        selected = touchMode == tm,
-                        onClick = { onTouchModeChange(tm) },
-                        label = { Text(label) }
-                    )
-                }
+            FilledTonalButton(onClick = onConnect, modifier = Modifier.heightIn(min = 40.dp)) { Text("Try") }
+            IconButton(onClick = onForget, modifier = Modifier.size(48.dp)) {
+                Icon(Icons.Rounded.Delete, contentDescription = "Forget ${host.hostName}")
             }
         }
     }
+}
+
+private val IPV4 = Regex("""^((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)$""")
+private val HOSTNAME = Regex("""^[A-Za-z0-9]([A-Za-z0-9-]{0,62})(\.[A-Za-z0-9-]{1,63})*$""")
+
+/** Parses "192.168.1.20" or "192.168.1.20:48790". Returns (host, port) or an error message. */
+internal fun parsePcAddress(address: String, portText: String): Pair<Pair<String, Int>?, String?> {
+    var host = address.trim()
+    var portStr = portText.trim()
+    val colon = host.lastIndexOf(':')
+    if (colon > 0 && host.count { it == ':' } == 1) {
+        portStr = host.substring(colon + 1)
+        host = host.substring(0, colon)
+    }
+    if (host.isEmpty()) return null to "Enter the PC's address"
+    val looksNumeric = host.all { it.isDigit() || it == '.' }
+    if (looksNumeric && !IPV4.matches(host)) return null to "That isn't a valid address (example: 192.168.1.20)"
+    if (!looksNumeric && !HOSTNAME.matches(host)) return null to "That isn't a valid address (example: 192.168.1.20)"
+    val port = if (portStr.isEmpty()) UltraProtocol.DEFAULT_PORT else portStr.toIntOrNull()
+    if (port == null || port !in 1..65535) return null to "Port must be a number from 1 to 65535"
+    return (host to port) to null
+}
+
+@Composable
+private fun ConnectByAddressDialog(
+    initial: SavedHost?,
+    onDismiss: () -> Unit,
+    onConnect: (String, Int) -> Unit
+) {
+    var address by rememberSaveable { mutableStateOf(initial?.ip ?: "") }
+    var port by rememberSaveable {
+        mutableStateOf((initial?.port ?: UltraProtocol.DEFAULT_PORT).toString())
+    }
+    var error by remember { mutableStateOf<String?>(null) }
+    val submit = {
+        val (result, err) = parsePcAddress(address, port)
+        error = err
+        if (result != null) onConnect(result.first, result.second)
+    }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        icon = { Icon(Icons.Rounded.Computer, contentDescription = null) },
+        title = { Text("Connect to a PC") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Text(
+                    "Type the address shown in the Ultra Display app on your PC (Home > Ways to connect).",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                OutlinedTextField(
+                    value = address,
+                    onValueChange = { address = it.trim(); error = null },
+                    label = { Text("PC address") },
+                    placeholder = { Text("192.168.1.20") },
+                    singleLine = true,
+                    isError = error != null,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri, imeAction = ImeAction.Next),
+                    modifier = Modifier.fillMaxWidth()
+                )
+                OutlinedTextField(
+                    value = port,
+                    onValueChange = { v -> port = v.filter { it.isDigit() }.take(5); error = null },
+                    label = { Text("Port") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number, imeAction = ImeAction.Go),
+                    keyboardActions = KeyboardActions(onGo = { submit() }),
+                    supportingText = {
+                        Text(error ?: "Leave as ${UltraProtocol.DEFAULT_PORT} unless the PC app shows another port")
+                    },
+                    isError = error != null,
+                    modifier = Modifier.fillMaxWidth()
+                )
+            }
+        },
+        confirmButton = { Button(onClick = submit) { Text("Connect") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } }
+    )
+}
+
+internal fun positionLabel(pos: String): String = when (pos) {
+    "left" -> "Left"
+    "above" -> "Above"
+    "below" -> "Below"
+    else -> "Right"
 }

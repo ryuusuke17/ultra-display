@@ -212,6 +212,10 @@ class FrameReassembler {
         var shardSizes = IntArray(256)
     }
 
+    private companion object {
+        const val STALE_FRAME_GAP = 3L
+    }
+
     private val slots = Array(8) { Slot() }
     var lastCompletedFrameId: Long = -1L
         private set
@@ -267,6 +271,7 @@ class FrameReassembler {
             windowFecRecovered++
         }
         if (fid > lastCompletedFrameId) lastCompletedFrameId = fid
+        expireStalePartials(fid)
         return AssembledFrame(
             frameId = fid,
             flags = slot.flags,
@@ -293,6 +298,25 @@ class FrameReassembler {
         windowFecRecovered = 0
         windowUnrecoveredFrames = 0
         return stats
+    }
+
+    /**
+     * A partial frame [STALE_FRAME_GAP] or more frames older than one that just completed will not
+     * finish (its missing shards were lost): count it as unrecoverable now and free its slot, so the
+     * loss rate and the keyframe request are accurate instead of waiting for the slot to be reused.
+     */
+    private fun expireStalePartials(completedFid: Long) {
+        for (slot in slots) {
+            if (slot.frameId >= 0L && !slot.completed && slot.k > 0 && completedFid - slot.frameId >= STALE_FRAME_GAP) {
+                windowExpectedDataShards += slot.k
+                windowReceivedDataShards += slot.receivedDataCount
+                windowUnrecoveredFrames++
+                slot.frameId = -1L
+                slot.k = 0
+                slot.receivedCount = 0
+                slot.receivedDataCount = 0
+            }
+        }
     }
 
     private fun resetSlot(slot: Slot, shard: UltraProtocol.VideoShard, recvUs: Long) {

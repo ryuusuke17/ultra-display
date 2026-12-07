@@ -16,7 +16,9 @@ use windows::Win32::System::Pipes::{PeekNamedPipe, WaitNamedPipeW};
 
 pub const VDD_PIPE_PATH: &str = r"\\.\pipe\MTTVirtualDisplayPipe";
 
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+/// Right after `RELOAD_DRIVER` / `SETDISPLAYCOUNT` the driver restarts and the pipe server is
+/// briefly gone, so "not found" is retried for the whole connect window.
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(3000);
 const REPLY_TIMEOUT: Duration = Duration::from_millis(800);
 
 /// Encodes a pipe command the way the driver reads it: UTF-16LE, no terminator.
@@ -40,6 +42,20 @@ pub fn pipe_available(pipe_path: &str) -> bool {
     }
 }
 
+/// Waits up to `timeout` for the pipe server to exist (e.g. after the driver reloaded).
+pub fn wait_for_pipe(pipe_path: &str, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if pipe_available(pipe_path) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
 fn open_pipe(pipe_path: &str) -> anyhow::Result<std::fs::File> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     let wide = to_wide(pipe_path);
@@ -56,7 +72,10 @@ fn open_pipe(pipe_path: &str) -> anyhow::Result<std::fs::File> {
                 }
             }
             Err(e) if e.kind() == ErrorKind::NotFound => {
-                anyhow::bail!("VDD control pipe not found ({pipe_path}); is the driver running?")
+                if Instant::now() >= deadline {
+                    anyhow::bail!("VDD control pipe not found ({pipe_path}); is the driver running?");
+                }
+                std::thread::sleep(Duration::from_millis(100));
             }
             Err(e) => return Err(anyhow::anyhow!("open VDD control pipe: {e}")),
         }

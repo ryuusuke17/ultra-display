@@ -5,13 +5,14 @@ use windows::core::PCWSTR;
 use windows::Win32::Devices::Display::{
     DisplayConfigGetDeviceInfo, GetDisplayConfigBufferSizes, QueryDisplayConfig, SetDisplayConfig,
     DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME,
-    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
+    DISPLAYCONFIG_MODE_INFO, DISPLAYCONFIG_MODE_INFO_TYPE_TARGET,
+    DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_VIRTUAL,
     DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INDIRECT_WIRED, DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL,
     DISPLAYCONFIG_PATH_INFO, DISPLAYCONFIG_SOURCE_DEVICE_NAME, DISPLAYCONFIG_TARGET_DEVICE_NAME,
     QDC_ALL_PATHS, QDC_ONLY_ACTIVE_PATHS, SDC_ALLOW_CHANGES, SDC_APPLY, SDC_SAVE_TO_DATABASE,
-    SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
+    SDC_TOPOLOGY_CLONE, SDC_TOPOLOGY_EXTEND, SDC_USE_SUPPLIED_DISPLAY_CONFIG,
 };
-use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, POINTL};
+use windows::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, LUID, POINTL};
 use windows::Win32::Graphics::Gdi::{
     ChangeDisplaySettingsExW, EnumDisplaySettingsW, CDS_UPDATEREGISTRY, DEVMODEW,
     DISP_CHANGE_SUCCESSFUL, DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, DM_POSITION,
@@ -333,23 +334,41 @@ pub fn set_topology_extend() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Win+P "Duplicate". Only used by the host self-test to check the Duplicate guard.
+pub fn set_topology_clone() -> anyhow::Result<()> {
+    let rc = unsafe { SetDisplayConfig(None, None, SDC_TOPOLOGY_CLONE | SDC_APPLY) };
+    if rc != 0 {
+        anyhow::bail!("SetDisplayConfig(SDC_TOPOLOGY_CLONE) failed with code {rc}");
+    }
+    Ok(())
+}
+
 /// The desktop layout before Extend Mode touched it, so it can be put back exactly.
 #[derive(Clone)]
 pub struct TopologySnapshot {
     paths: Vec<DISPLAYCONFIG_PATH_INFO>,
     modes: Vec<DISPLAYCONFIG_MODE_INFO>,
+    /// Monitor device path of each saved path's target, used to remap adapter LUIDs that
+    /// changed meanwhile (an IddCx driver reload re-creates its adapter).
+    target_paths: Vec<String>,
     /// The VDD monitor was already on the desktop before we started.
     pub had_vdd: bool,
+}
+
+fn luid_key(l: LUID) -> (i32, u32) {
+    (l.HighPart, l.LowPart)
 }
 
 impl TopologySnapshot {
     pub fn capture() -> anyhow::Result<Self> {
         let (paths, modes) = query_active_config()?;
-        let had_vdd = paths
-            .iter()
-            .filter_map(describe_path)
-            .any(|d| d.is_vdd);
-        Ok(Self { paths, modes, had_vdd })
+        let described: Vec<Option<ActiveDisplay>> = paths.iter().map(describe_path).collect();
+        let had_vdd = described.iter().flatten().any(|d| d.is_vdd);
+        let target_paths = described
+            .into_iter()
+            .map(|d| d.map(|d| d.device_path).unwrap_or_default())
+            .collect();
+        Ok(Self { paths, modes, target_paths, had_vdd })
     }
 
     pub fn path_count(&self) -> usize {
@@ -360,22 +379,88 @@ impl TopologySnapshot {
     /// If the VDD adapter was re-created meanwhile the saved paths can be stale; then
     /// fall back to just taking the VDD monitor off the desktop (if it wasn't there before).
     pub fn restore(&self) -> anyhow::Result<()> {
-        let rc = unsafe {
+        let apply = |paths: &[DISPLAYCONFIG_PATH_INFO], modes: &[DISPLAYCONFIG_MODE_INFO]| unsafe {
             SetDisplayConfig(
-                Some(&self.paths),
-                Some(&self.modes),
+                Some(paths),
+                Some(modes),
                 SDC_APPLY | SDC_USE_SUPPLIED_DISPLAY_CONFIG | SDC_ALLOW_CHANGES | SDC_SAVE_TO_DATABASE,
             )
         };
+        let rc = apply(&self.paths, &self.modes);
         if rc == 0 {
             info!(paths = self.paths.len(), "restored display topology");
             return Ok(());
         }
-        warn!(code = rc, "restoring saved display topology failed");
+        warn!(code = rc, "restoring saved display topology failed; remapping adapters");
+        if let Some((paths, modes)) = self.remapped() {
+            let rc2 = apply(&paths, &modes);
+            if rc2 == 0 {
+                info!(paths = paths.len(), "restored display topology after remapping adapters");
+                return Ok(());
+            }
+            warn!(code = rc2, "restoring remapped display topology failed");
+        }
         if !self.had_vdd {
             return detach_vdd_monitors();
         }
         anyhow::bail!("SetDisplayConfig(restore) failed with code {rc}")
+    }
+}
+
+impl TopologySnapshot {
+    /// The saved layout with adapter LUIDs / target ids updated to the current ones, matched by
+    /// monitor device path. `None` if nothing changed or a saved monitor is gone.
+    fn remapped(&self) -> Option<(Vec<DISPLAYCONFIG_PATH_INFO>, Vec<DISPLAYCONFIG_MODE_INFO>)> {
+        let (current, _) = query_config(QDC_ALL_PATHS).ok()?;
+        let mut adapter_map: Vec<((i32, u32), LUID)> = Vec::new();
+        let mut target_map: Vec<(((i32, u32), u32), u32)> = Vec::new();
+        for (saved, dev_path) in self.paths.iter().zip(&self.target_paths) {
+            if dev_path.is_empty() {
+                continue;
+            }
+            let now = current.iter().find(|p| {
+                describe_target(p)
+                    .map(|(_, dp, _)| dp.eq_ignore_ascii_case(dev_path))
+                    .unwrap_or(false)
+            })?;
+            let old = luid_key(saved.targetInfo.adapterId);
+            if old != luid_key(now.targetInfo.adapterId) && !adapter_map.iter().any(|(k, _)| *k == old) {
+                adapter_map.push((old, now.targetInfo.adapterId));
+            }
+            target_map.push(((old, saved.targetInfo.id), now.targetInfo.id));
+        }
+        let changed_target = target_map.iter().any(|((_, o), n)| o != n);
+        if adapter_map.is_empty() && !changed_target {
+            return None;
+        }
+        let map_luid = |l: LUID| {
+            adapter_map
+                .iter()
+                .find(|(k, _)| *k == luid_key(l))
+                .map(|(_, v)| *v)
+                .unwrap_or(l)
+        };
+        let map_target = |l: LUID, id: u32| {
+            target_map
+                .iter()
+                .find(|((k, i), _)| *k == luid_key(l) && *i == id)
+                .map(|(_, n)| *n)
+                .unwrap_or(id)
+        };
+        let mut paths = self.paths.clone();
+        for p in &mut paths {
+            p.targetInfo.id = map_target(p.targetInfo.adapterId, p.targetInfo.id);
+            p.targetInfo.adapterId = map_luid(p.targetInfo.adapterId);
+            p.sourceInfo.adapterId = map_luid(p.sourceInfo.adapterId);
+        }
+        let mut modes = self.modes.clone();
+        for m in &mut modes {
+            if m.infoType == DISPLAYCONFIG_MODE_INFO_TYPE_TARGET {
+                m.id = map_target(m.adapterId, m.id);
+            }
+            m.adapterId = map_luid(m.adapterId);
+        }
+        Some((paths, modes))
     }
 }
 

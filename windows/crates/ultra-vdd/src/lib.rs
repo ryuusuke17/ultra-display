@@ -14,14 +14,15 @@ pub use device::{
 };
 pub use display_config::{
     apply_monitor_mode, compute_extend_origin, detach_vdd_monitors, list_active_displays,
-    list_available_external_targets, list_display_modes, pick_best_mode, set_topology_extend,
+    list_available_external_targets, list_display_modes, pick_best_mode, set_topology_clone,
+    set_topology_extend,
     ActiveDisplay, ExtendPosition, ExternalTarget, ModeOutcome, TopologySnapshot,
 };
 pub use pipe_client::{
     pipe_available, send_vdd_pipe_command, vdd_ping, vdd_reload_driver, vdd_set_display_count,
-    VDD_PIPE_PATH,
+    wait_for_pipe, VDD_PIPE_PATH,
 };
-pub use vdd_installer::{find_bundled_vdd_script, launch_elevated_vdd_install};
+pub use vdd_installer::{find_bundled_vdd_script, launch_elevated_vdd_install, VddInstallOutcome};
 pub use vdd_settings::{ensure_vdd_resolution_xml, vdd_settings_path, write_vdd_settings, VDD_SETTINGS_PATH};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -44,6 +45,14 @@ pub struct VddStatus {
     /// Connected physical monitors / dummy plugs, including ones in Duplicate or switched off
     /// in the topology. Extend Mode can use any of them without a VDD.
     pub external_available: Vec<String>,
+}
+
+impl VddStatus {
+    /// The driver device exists but is not running: usually a reboot is pending after install,
+    /// or Device Manager reports a problem code.
+    pub fn needs_restart(&self) -> bool {
+        self.device_present && !self.installed
+    }
 }
 
 impl VddStatus {
@@ -176,21 +185,60 @@ pub struct ExtendRequest {
     pub allow_external: bool,
 }
 
+/// The VDD monitor when it has its own desktop area. A VDD path that shares its GDI source with
+/// another display (Win+P "Duplicate") is skipped: its GDI name is the primary's, so changing its
+/// mode or capturing it would hit the primary monitor.
 fn find_vdd_display() -> Option<ActiveDisplay> {
-    list_active_displays().into_iter().find(|d| d.is_vdd)
+    pick_extended_vdd(&list_active_displays())
 }
 
-fn wait_for_vdd_display(timeout: Duration) -> Option<ActiveDisplay> {
+fn pick_extended_vdd(displays: &[ActiveDisplay]) -> Option<ActiveDisplay> {
+    displays
+        .iter()
+        .filter(|d| d.is_vdd)
+        .find(|d| displays.iter().filter(|o| o.gdi_name.eq_ignore_ascii_case(&d.gdi_name)).count() == 1)
+        .cloned()
+}
+
+fn any_vdd_active() -> bool {
+    list_active_displays().iter().any(|d| d.is_vdd)
+}
+
+fn wait_until(timeout: Duration, mut done: impl FnMut() -> bool) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
-        if let Some(d) = find_vdd_display() {
-            return Some(d);
+        if done() {
+            return true;
         }
         if Instant::now() >= deadline {
-            return None;
+            return false;
         }
         std::thread::sleep(Duration::from_millis(150));
     }
+}
+
+fn wait_for_vdd_display(timeout: Duration) -> Option<ActiveDisplay> {
+    let mut found = None;
+    wait_until(timeout, || {
+        found = find_vdd_display();
+        found.is_some()
+    });
+    found
+}
+
+/// Reload the driver and wait for it to really restart: the old VDD path keeps answering for a
+/// moment after `RELOAD_DRIVER`, so wait for it to go away (if it was there) before waiting for
+/// the reloaded monitor, then for the control pipe to come back.
+fn reload_and_wait(notes: &mut Vec<String>) {
+    let was_active = any_vdd_active();
+    if let Err(e) = vdd_reload_driver(VDD_PIPE_PATH) {
+        notes.push(format!("Driver reload failed: {e}"));
+        return;
+    }
+    if was_active && !wait_until(Duration::from_millis(2500), || !any_vdd_active()) {
+        info!("virtual monitor stayed attached through the driver reload");
+    }
+    let _ = wait_for_pipe(VDD_PIPE_PATH, Duration::from_millis(3000));
 }
 
 /// DXGI can lag a moment behind a topology change; wait for `name` to show up.
@@ -251,31 +299,37 @@ pub fn prepare_extend_display(
 
         if changed && pipe {
             info!(w, h, hz, "new mode added to vdd_settings.xml; reloading driver");
-            if let Err(e) = vdd_reload_driver(VDD_PIPE_PATH) {
-                notes.push(format!("Driver reload failed: {e}"));
-            } else {
-                std::thread::sleep(Duration::from_millis(400));
-            }
+            reload_and_wait(&mut notes);
+        } else if changed {
+            notes.push(
+                "The display driver is not listening for commands, so the new resolution only                  takes effect after restarting the PC"
+                    .into(),
+            );
         }
 
-        let mut vdd = wait_for_vdd_display(Duration::from_millis(if changed { 2500 } else { 300 }));
+        // A cold driver restart (WUDFHost) can take several seconds on x64.
+        let mut vdd = wait_for_vdd_display(Duration::from_millis(if changed { 6000 } else { 1000 }));
         if vdd.is_none() {
+            // Also covers a VDD in Duplicate with the primary: extending gives it its own area.
             if let Err(e) = set_topology_extend() {
                 topo_err = Some(e.to_string());
             }
-            vdd = wait_for_vdd_display(Duration::from_millis(800));
+            vdd = wait_for_vdd_display(Duration::from_millis(1500));
         }
-        if vdd.is_none() && pipe {
+        if vdd.is_none() && wait_for_pipe(VDD_PIPE_PATH, Duration::from_millis(1500)) {
             // Monitor count may be 0 in the XML; ask for one (the driver reloads itself).
-            if let Err(e) = vdd_set_display_count(VDD_PIPE_PATH, 1) {
-                notes.push(format!("SETDISPLAYCOUNT failed: {e}"));
+            match vdd_set_display_count(VDD_PIPE_PATH, 1) {
+                Ok(()) => {
+                    let _ = wait_for_pipe(VDD_PIPE_PATH, Duration::from_millis(3000));
+                }
+                Err(e) => notes.push(format!("SETDISPLAYCOUNT failed: {e}")),
             }
-            vdd = wait_for_vdd_display(Duration::from_millis(2500));
+            vdd = wait_for_vdd_display(Duration::from_millis(6000));
             if vdd.is_none() {
                 if let Err(e) = set_topology_extend() {
                     topo_err = Some(e.to_string());
                 }
-                vdd = wait_for_vdd_display(Duration::from_millis(800));
+                vdd = wait_for_vdd_display(Duration::from_millis(1500));
             }
         }
 
@@ -288,7 +342,7 @@ pub fn prepare_extend_display(
             });
         };
 
-        let Some(monitors) = wait_for_dxgi_output(&vdd.gdi_name, Duration::from_millis(1500)) else {
+        let Some(monitors) = wait_for_dxgi_output(&vdd.gdi_name, Duration::from_millis(3000)) else {
             return Err(ExtendError::MonitorNotAttached(format!(
                 "{} is active but DXGI does not list it",
                 vdd.gdi_name
@@ -311,7 +365,9 @@ pub fn prepare_extend_display(
             }
         }
 
-        let monitors = wait_for_dxgi_output(&vdd.gdi_name, Duration::from_millis(1500))
+        // A mode change can re-create the monitor under a new GDI name; look it up again.
+        let vdd = wait_for_vdd_display(Duration::from_millis(1500)).unwrap_or(vdd);
+        let monitors = wait_for_dxgi_output(&vdd.gdi_name, Duration::from_millis(3000))
             .unwrap_or(monitors);
         let Some(target) = monitors
             .iter()
@@ -344,8 +400,10 @@ pub fn prepare_extend_display(
         return Err(ExtendError::DriverBlockedByPolicy);
     }
     Err(ExtendError::DriverMissing(match (dev.present, dev.problem_code) {
-        (true, Some(code)) => format!(" (device present, Device Manager problem code {code})"),
-        (true, None) => " (device present but not started)".into(),
+        (true, Some(code)) => format!(
+            " (device present, Device Manager problem code {code}; restart the PC or reinstall the driver)"
+        ),
+        (true, None) => " (device present but not started; restart the PC to finish installing it)".into(),
         _ => String::new(),
     }))
 }
@@ -496,5 +554,28 @@ mod tests {
         // A guard without a snapshot is inert either way; keep() must not panic.
         ExtendGuard::new(None).keep();
         assert!(ExtendGuard::new(None).into_snapshot().is_none());
+    }
+
+    fn display(gdi: &str, vdd: bool) -> ActiveDisplay {
+        ActiveDisplay {
+            gdi_name: gdi.into(),
+            friendly_name: String::new(),
+            device_path: String::new(),
+            edid_manufacturer: 0,
+            edid_product: 0,
+            indirect: vdd,
+            internal: !vdd,
+            is_vdd: vdd,
+        }
+    }
+
+    #[test]
+    fn duplicated_vdd_is_never_picked() {
+        // Win+P Duplicate: the VDD shares \\.\DISPLAY1 with the laptop panel.
+        let dup = [display(r"\\.\DISPLAY1", false), display(r"\\.\DISPLAY1", true)];
+        assert!(pick_extended_vdd(&dup).is_none());
+        let ext = [display(r"\\.\DISPLAY1", false), display(r"\\.\DISPLAY3", true)];
+        assert_eq!(pick_extended_vdd(&ext).unwrap().gdi_name, r"\\.\DISPLAY3");
+        assert!(pick_extended_vdd(&[display(r"\\.\DISPLAY1", false)]).is_none());
     }
 }

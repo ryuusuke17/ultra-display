@@ -199,7 +199,7 @@ class StreamClient(
             } catch (t: Throwable) {
                 if (running.get()) {
                     Log.e("UltraDisplay", "Stream error: ${t.message}", t)
-                    onError(t.message ?: "Connection failed", null)
+                    onError(friendlyNetworkError(t), null)
                 }
             } finally {
                 releaseLocks()
@@ -301,8 +301,9 @@ class StreamClient(
 
         if (ack.error.isNotBlank()) {
             val msg = when (ack.error) {
-                "INVALID_PIN" -> "Invalid 6-digit PIN"
-                "NEED_PIN_PROOF" -> "Enter the 6-digit PIN shown on the Windows PC"
+                // Sessions are zero-PIN; a PIN request means the PC runs an older Ultra Display.
+                "INVALID_PIN", "NEED_PIN_PROOF" ->
+                    "This PC asked for a pairing PIN. Update Ultra Display on the PC to the latest version, then try again."
                 else -> extendErrorMessage(ack.error) ?: ack.error
             }
             Log.w("UltraDisplay", "Handshake rejected: ${ack.error}")
@@ -460,7 +461,7 @@ class StreamClient(
                         if (handshakeWaitTicks >= 25) {
                             Log.w("UltraDisplay", "UDP handshake timed out waiting for PC")
                             running.set(false)
-                            onError("No response from PC (make sure Ultra Display is running & Firewall allows port $port)", null)
+                            onError("The PC didn't answer. Make sure Ultra Display is open on the PC, both devices are on the same network, and Windows Firewall allows Ultra Display (port $port).", null)
                             break
                         }
                         sendRawControlOrData(buildHandshake(lastChallengedHostPubKey ?: hostPubKeyB64))
@@ -497,12 +498,15 @@ class StreamClient(
 
         val buf = ByteArray(2048)
         val dp = DatagramPacket(buf, buf.size)
+        val udpLinkLabel = udpLinkLabel(hostIp)
+        var lastRxMs = System.currentTimeMillis()
         while (running.get()) {
             try {
                 // CRITICAL: DatagramSocket.receive() shrinks dp.length to the previous packet's
                 // size (e.g. a 16-byte PONG), truncating every subsequent video shard unless reset!
                 dp.setLength(buf.size)
                 sock.receive(dp)
+                lastRxMs = System.currentTimeMillis()
                 val recvUs = System.nanoTime() / 1000L
                 bytesInWindow += dp.length
                 processInboundPacket(dp.data, dp.offset, dp.length, recvUs, reassembler) { assembled ->
@@ -524,7 +528,7 @@ class StreamClient(
                             decodeMs = lastDecodeUs.get() / 1000f,
                             lossPct = lastLossPermille / 10f,
                             fecRecoveredCount = fecRecoveredTotal.get(),
-                            linkLabel = "Wi-Fi UDP",
+                            linkLabel = udpLinkLabel,
                             encrypted = sessionCipher != null,
                             displayMode = negotiatedMode
                         )
@@ -534,6 +538,16 @@ class StreamClient(
                     metricTimer = nowMs
                 }
             } catch (_: java.net.SocketTimeoutException) {
+            }
+            // The PC answers pings every 250 ms even when the screen is still, so silence means
+            // the link is gone (PC app closed, Wi-Fi dropped). Say so instead of freezing.
+            if (handshakeCompleted && running.get() && System.currentTimeMillis() - lastRxMs > LINK_LOST_MS) {
+                Log.w("UltraDisplay", "No packets from $hostIp:$port for ${LINK_LOST_MS} ms; link lost")
+                running.set(false)
+                onError(
+                    "Lost the connection to the PC. Check that both devices are still on the same Wi-Fi and Ultra Display is open on the PC.",
+                    null
+                )
             }
         }
     }
@@ -570,7 +584,7 @@ class StreamClient(
                         if (handshakeWaitTicks >= 25) {
                             Log.w("UltraDisplay", "ADB TCP handshake timed out")
                             running.set(false)
-                            onError("No response over USB ADB (make sure Ultra Display is running on PC)", null)
+                            onError("The PC didn't answer over the USB cable. Make sure Ultra Display is open on the PC and USB debugging is allowed on this device.", null)
                             break
                         }
                         sendTcpPacket(out, buildHandshake(lastChallengedHostPubKey ?: hostPubKeyB64))
@@ -630,7 +644,7 @@ class StreamClient(
                         rttMs = latestRttUs.get() / 1000f,
                         decodeMs = lastDecodeUs.get() / 1000f,
                         fecRecoveredCount = 0L,
-                        linkLabel = "USB ADB",
+                        linkLabel = "USB cable",
                         encrypted = sessionCipher != null,
                         displayMode = negotiatedMode
                     )
@@ -651,4 +665,31 @@ class StreamClient(
             out.flush()
         }
     }
+}
+
+/** Turns a low-level exception into something a person can act on, keeping the detail after a blank line. */
+internal fun friendlyNetworkError(t: Throwable): String {
+    val raw = t.message.orEmpty()
+    val lower = raw.lowercase()
+    val headline = when {
+        t is java.net.UnknownHostException -> "That PC address could not be found. Check the IP address."
+        "econnrefused" in lower || "connection refused" in lower ->
+            "The PC refused the connection. Make sure Ultra Display is open on the PC."
+        "enetunreach" in lower || "network is unreachable" in lower || "ehostunreach" in lower ->
+            "This device can't reach the PC. Connect both to the same Wi-Fi, or use a USB cable."
+        t is java.net.SocketTimeoutException || "timed out" in lower -> "The connection to the PC timed out."
+        "eaddrinuse" in lower -> "Another app is using the Ultra Display port. Close it and try again."
+        else -> "The connection to the PC was lost."
+    }
+    return if (raw.isBlank()) headline else "$headline\n\nDetails: $raw"
+}
+
+/** Silence from the PC longer than this ends the session with an error (ms). */
+internal const val LINK_LOST_MS = 4000L
+
+/** Stats label for a UDP session, from the PC's address. */
+internal fun udpLinkLabel(hostIp: String): String = when {
+    hostIp.startsWith("192.168.42.") || hostIp.startsWith("192.168.137.") -> "USB tethering"
+    hostIp.startsWith("192.168.43.") || hostIp.startsWith("192.168.49.") -> "Hotspot"
+    else -> "Wi-Fi"
 }

@@ -39,6 +39,8 @@ pub struct HostSettings {
     pub prefer_hevc: bool,
     pub hardware_cursor: bool,
     pub raw_lan: bool,
+    /// Longest side of the stream in pixels; 0 = use the tablet's choice.
+    pub max_long_side: u32,
 }
 
 impl Default for HostSettings {
@@ -53,6 +55,7 @@ impl Default for HostSettings {
             prefer_hevc: true,
             hardware_cursor: true,
             raw_lan: true,
+            max_long_side: 0,
         }
     }
 }
@@ -193,8 +196,10 @@ pub fn start_engine() -> EngineHandle {
 }
 
 struct ActivePipeline {
-    duplicator: DxgiDuplicator,
+    // Field order is drop order: the encoder must shut down (see MfVideoEncoder's Drop) before
+    // the duplicator releases the D3D device and the NV12 textures the encoder may still read.
     encoder: Box<dyn VideoEncoder>,
+    duplicator: DxgiDuplicator,
     abr: DelayGradientAbr,
     injector: InputInjector,
     codec: CodecKind,
@@ -215,6 +220,7 @@ fn init_pipeline(
     };
     let req_w = if hs.width > 0 { hs.width } else { mon.width };
     let req_h = if hs.height > 0 { hs.height } else { mon.height };
+    let (req_w, req_h) = cap_to_long_side(req_w, req_h, host_cfg.max_long_side);
     let fps = hs.fps.clamp(30, 144).min(host_cfg.target_fps.max(30));
 
     let duplicator = DxgiDuplicator::new(mon.adapter_index, mon.output_index, req_w, req_h)
@@ -621,9 +627,12 @@ fn run_session_loop(
 
                     let mut mons = monitors_arc.read().map(|g| g.clone()).unwrap_or_default();
                     let mon_idx = if want_extend {
+                        let cap = settings_arc.read().map(|g| g.max_long_side).unwrap_or(0);
+                        let (ext_w, ext_h) =
+                            extend_size_capped(handshake.width, handshake.height, cap);
                         let req = ExtendRequest {
-                            width: handshake.width.max(1280),
-                            height: handshake.height.max(720),
+                            width: ext_w,
+                            height: ext_h,
                             hz: stream_fps,
                             position: extend_pos,
                             allow_external: true,
@@ -717,6 +726,8 @@ fn run_session_loop(
                             }
                             if let Ok(mut e) = encoder_name.write() {
                                 *e = pipe.encoder.backend_name().to_string();
+                                stats.stream_width.store(pipe.duplicator.out_width, Ordering::Relaxed);
+                                stats.stream_height.store(pipe.duplicator.out_height, Ordering::Relaxed);
                             }
                             // Reflect the session's actual mode in the host dashboard.
                             if let Ok(mut g) = settings_arc.write() {
@@ -780,6 +791,9 @@ fn run_session_loop(
                 InboundEvent::Pen(pen) => {
                     if let Some(pipe) = &mut pipeline {
                         let res = pipe.injector.handle_pen(&pen);
+                        if pipe.injector.pen_unavailable() {
+                            stats.pen_device_failed.store(true, Ordering::Relaxed);
+                        }
                         if res.injected > 0 {
                             stats
                                 .pen_events_injected
@@ -793,6 +807,9 @@ fn run_session_loop(
                 InboundEvent::Touch(touch) => {
                     if let Some(pipe) = &mut pipeline {
                         let res = pipe.injector.handle_touch(&touch);
+                        if pipe.injector.touch_unavailable() {
+                            stats.touch_device_failed.store(true, Ordering::Relaxed);
+                        }
                         if res.injected > 0 {
                             stats
                                 .touch_events_injected
@@ -872,9 +889,10 @@ fn run_session_loop(
                 let mut mons = monitors_arc.read().map(|g| g.clone()).unwrap_or_default();
                 let mut extend_ok = false;
                 let mon_idx = if want_extend {
+                    let (ext_w, ext_h) = extend_size_capped(hs.width, hs.height, cfg.max_long_side);
                     let req = ExtendRequest {
-                        width: hs.width.max(1280),
-                        height: hs.height.max(720),
+                        width: ext_w,
+                        height: ext_h,
                         hz: stream_fps,
                         position: cfg.extend_position,
                         allow_external: true,
@@ -913,6 +931,8 @@ fn run_session_loop(
                     Ok((mon, pipe)) => {
                         if let Ok(mut e) = encoder_name.write() {
                             *e = pipe.encoder.backend_name().to_string();
+                                stats.stream_width.store(pipe.duplicator.out_width, Ordering::Relaxed);
+                                stats.stream_height.store(pipe.duplicator.out_height, Ordering::Relaxed);
                         }
                         let ack = stream_ack(
                             &pipe,
@@ -1093,9 +1113,9 @@ fn run_session_loop(
                             if let Ok(packets) = pipe.encoder.encode_texture(&cached, idr) {
                                 for pkt in packets {
                                     stats.encode_us.store(pkt.encode_us, Ordering::Relaxed);
-                                    let ts = session_epoch
-                                        .map(|e| e.elapsed().as_micros() as u64)
-                                        .unwrap_or(0);
+                                    // Same clock as captured frames, so the tablet's delay
+                                    // estimate doesn't jump when a repeat frame is sent.
+                                    let ts = pipe.duplicator.clock_us();
                                     let is_hevc = pkt.codec == CodecKind::Hevc;
                                     if let Ok((_, _, pacing_us)) = server.send_video_frame(
                                         frame_id,
@@ -1135,7 +1155,8 @@ fn run_session_loop(
                     }
                     std::thread::sleep(Duration::from_millis(16));
                     // Topology changes reorder DXGI outputs; stale indices never recover on their own.
-                    rebuild_capture = capture_errors >= 30;
+                    rebuild_capture =
+                        capture_errors >= 30 || format!("{e:#}").contains("pipeline must be rebuilt");
                 }
             }
         } else {
@@ -1173,6 +1194,8 @@ fn run_session_loop(
                                 }
                                 if let Ok(mut e) = encoder_name.write() {
                                     *e = pipe.encoder.backend_name().to_string();
+                                stats.stream_width.store(pipe.duplicator.out_width, Ordering::Relaxed);
+                                stats.stream_height.store(pipe.duplicator.out_height, Ordering::Relaxed);
                                 }
                                 pipeline = Some(pipe);
                                 capture_errors = 0;
@@ -1197,4 +1220,63 @@ fn run_session_loop(
     }
 
     Ok(())
+}
+
+/// The virtual monitor size for a tablet of `w x h`: at least 1280x720 in the tablet's own
+/// orientation (a portrait tablet must not be widened to 1280 px), keeping its aspect.
+pub(crate) fn extend_size(w: u32, h: u32) -> (u32, u32) {
+    let (w, h) = (w.max(1), h.max(1));
+    let (long, short) = if w >= h { (w, h) } else { (h, w) };
+    let scale = (1280.0 / long as f64).max(720.0 / short as f64).max(1.0);
+    let long = ((long as f64 * scale).round() as u32 + 1) & !1;
+    let short = ((short as f64 * scale).round() as u32 + 1) & !1;
+    if w >= h { (long, short) } else { (short, long) }
+}
+
+/// Scales `w x h` down (never up) so its longer side is at most `cap`, keeping the shape and
+/// even sides. `cap == 0` means no limit. The PC's "Resolution" setting is applied this way, on top
+/// of the tablet's own request, so the smaller of the two wins.
+pub(crate) fn cap_to_long_side(w: u32, h: u32, cap: u32) -> (u32, u32) {
+    let long = w.max(h);
+    if cap == 0 || long <= cap || long == 0 {
+        return (w, h);
+    }
+    let scale = cap as f64 / long as f64;
+    let sw = (((w as f64 * scale).round() as u32) & !1).max(2);
+    let sh = (((h as f64 * scale).round() as u32) & !1).max(2);
+    (sw, sh)
+}
+
+/// The second-screen size for a request, after the PC's resolution limit.
+pub(crate) fn extend_size_capped(w: u32, h: u32, cap: u32) -> (u32, u32) {
+    let (cw, ch) = cap_to_long_side(w, h, cap);
+    extend_size(cw, ch)
+}
+
+#[cfg(test)]
+mod extend_size_tests {
+    use super::{cap_to_long_side, extend_size, extend_size_capped};
+
+    #[test]
+    fn resolution_cap_keeps_shape_and_never_upscales() {
+        assert_eq!(cap_to_long_side(2560, 1600, 0), (2560, 1600));
+        assert_eq!(cap_to_long_side(2560, 1600, 1920), (1920, 1200));
+        assert_eq!(cap_to_long_side(2560, 1600, 1280), (1280, 800));
+        assert_eq!(cap_to_long_side(1600, 2560, 1280), (800, 1280));
+        // A smaller request than the cap is left alone.
+        assert_eq!(cap_to_long_side(1600, 1000, 1920), (1600, 1000));
+        assert_eq!(extend_size_capped(2560, 1600, 1600), (1600, 1000));
+    }
+
+    #[test]
+    fn keeps_tablet_orientation_and_size() {
+        assert_eq!(extend_size(2560, 1600), (2560, 1600));
+        assert_eq!(extend_size(1600, 2560), (1600, 2560));
+        assert_eq!(extend_size(1200, 1920), (1200, 1920));
+        // Small phones are scaled up, aspect kept, never widened past their orientation.
+        let (w, h) = extend_size(720, 1280);
+        assert_eq!((w, h), (720, 1280));
+        let (w, h) = extend_size(1080, 600);
+        assert!(w >= 1280 && h >= 720 && w > h);
+    }
 }

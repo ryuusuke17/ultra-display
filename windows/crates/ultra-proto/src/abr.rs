@@ -21,7 +21,18 @@ pub struct DelayGradientAbr {
     prev_owd_us: Option<i64>,
     smoothed_grad_us: f64,
     clean_streak_ticks: u32,
+    /// Lowest one-way delay seen in the current baseline window.
+    window_min_owd_us: Option<i64>,
+    window_ticks: u32,
 }
+
+/// Feedback ticks (50 ms each) per baseline window: the delay baseline is re-learned every 10 s,
+/// so slow PC/tablet clock drift can't look like a permanently growing queue.
+const BASELINE_WINDOW_TICKS: u32 = 200;
+
+/// Wi-Fi sessions start at this share of the maximum and ramp up while the link stays clean,
+/// instead of flooding a shared Wi-Fi channel at full rate from the first frame.
+const WIFI_START_PERCENT: u64 = 60;
 
 impl DelayGradientAbr {
     pub fn new(max_bitrate_bps: u32, transport: LinkTransportKind) -> Self {
@@ -30,8 +41,14 @@ impl DelayGradientAbr {
             LinkTransportKind::Hotspot | LinkTransportKind::WifiLan => 15,
         };
         let min_bps = 4_000_000.min(max_bitrate_bps);
+        let start_bps = match transport {
+            LinkTransportKind::UsbAdb | LinkTransportKind::UsbTether => max_bitrate_bps,
+            LinkTransportKind::Hotspot | LinkTransportKind::WifiLan => {
+                (max_bitrate_bps as u64 * WIFI_START_PERCENT / 100) as u32
+            }
+        };
         Self {
-            current_bitrate_bps: max_bitrate_bps.clamp(min_bps, max_bitrate_bps),
+            current_bitrate_bps: start_bps.clamp(min_bps, max_bitrate_bps.max(min_bps)),
             min_bitrate_bps: min_bps,
             max_bitrate_bps: max_bitrate_bps.max(min_bps),
             parity_percent: initial_parity,
@@ -40,6 +57,8 @@ impl DelayGradientAbr {
             prev_owd_us: None,
             smoothed_grad_us: 0.0,
             clean_streak_ticks: 0,
+            window_min_owd_us: None,
+            window_ticks: 0,
         }
     }
 
@@ -51,6 +70,14 @@ impl DelayGradientAbr {
     /// Consumes a 50 ms feedback packet and returns `(new_bitrate_bps, parity_percent)`.
     pub fn on_feedback(&mut self, fb: &FeedbackTelemetry) -> (u32, u8) {
         let raw_owd = fb.last_frame_recv_us as i64 - fb.last_frame_send_us as i64;
+        self.window_min_owd_us = Some(self.window_min_owd_us.map_or(raw_owd, |m| m.min(raw_owd)));
+        self.window_ticks += 1;
+        if self.window_ticks >= BASELINE_WINDOW_TICKS {
+            // Re-learn the baseline from the last window (tracks clock drift in either direction).
+            self.baseline_owd_us = self.window_min_owd_us;
+            self.window_min_owd_us = None;
+            self.window_ticks = 0;
+        }
         let base = match self.baseline_owd_us {
             Some(b) => {
                 let nb = b.min(raw_owd);
@@ -77,10 +104,10 @@ impl DelayGradientAbr {
             self.current_bitrate_bps = reduced.max(self.min_bitrate_bps);
         } else if fb.loss_permille == 0 && queue_delay_us < 1_500 {
             self.clean_streak_ticks += 1;
-            // Additive increase (+75 kbps per 50 ms tick = +1.5 Mbps/sec) after 500 ms clean.
+            // Additive increase (+150 kbps per 50 ms tick = +3 Mbps/sec) after 500 ms clean.
             if self.clean_streak_ticks >= 10 {
                 self.current_bitrate_bps =
-                    (self.current_bitrate_bps + 75_000).min(self.max_bitrate_bps);
+                    (self.current_bitrate_bps + 150_000).min(self.max_bitrate_bps);
             }
         }
 
@@ -155,7 +182,8 @@ mod tests {
             decode_us: 3000,
             request_idr: false,
         });
-        assert_eq!(bps, 40_000_000);
+        // Wi-Fi starts below the cap and ramps up.
+        assert_eq!(bps, 24_000_000);
         assert_eq!(parity, 10);
 
         // +7 ms queuing spike before any packet loss!
@@ -168,7 +196,7 @@ mod tests {
             decode_us: 3000,
             request_idr: false,
         });
-        assert_eq!(bps_after_spike, 34_000_000);
+        assert_eq!(bps_after_spike, 20_400_000);
 
         // 20 clean ticks should ramp bitrate back up
         let mut last = bps_after_spike;
@@ -185,6 +213,35 @@ mod tests {
             last = b;
         }
         assert!(last > bps_after_spike);
+    }
+
+    #[test]
+    fn usb_starts_at_full_rate() {
+        let abr = DelayGradientAbr::new(40_000_000, LinkTransportKind::UsbAdb);
+        assert_eq!(abr.current_bitrate_bps, 40_000_000);
+    }
+
+    #[test]
+    fn clock_drift_does_not_pin_bitrate_at_floor() {
+        let mut abr = DelayGradientAbr::new(40_000_000, LinkTransportKind::WifiLan);
+        // The tablet's clock runs 100 ppm fast (5 us per 50 ms tick): after 10 minutes the
+        // measured delay is 60 ms above the first sample. A never-reset baseline sees that as
+        // a 60 ms queue and keeps cutting the bitrate.
+        let mut last = 0;
+        for i in 0..12_000u64 {
+            let drift = i * 5;
+            let (b, _) = abr.on_feedback(&FeedbackTelemetry {
+                last_frame_id: i as u32,
+                last_frame_send_us: i * 50_000,
+                last_frame_recv_us: i * 50_000 + 2_000 + drift,
+                loss_permille: 0,
+                fec_recovered: 0,
+                decode_us: 3000,
+                request_idr: false,
+            });
+            last = b;
+        }
+        assert!(last > 30_000_000, "bitrate collapsed to {last}");
     }
 
     #[test]

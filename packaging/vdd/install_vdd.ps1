@@ -12,6 +12,7 @@ Exit codes:
   1  Installation failed (see C:\VirtualDisplayDriver\install.log)
   3  Not attempted: Windows on ARM64 with Secure Boot only loads Microsoft-signed display
      drivers, and this driver is not Microsoft-signed (pnputil would fail with 0x800B0109).
+  4  Installed, but Windows needs a restart before the virtual display can start.
 #>
 [CmdletBinding()]
 param(
@@ -21,6 +22,21 @@ param(
 
 $ErrorActionPreference = "Stop"
 $ExitBlockedByPolicy = 3
+$ExitRebootRequired = 4
+
+# A 32-bit PowerShell on 64-bit Windows (e.g. launched by a 32-bit installer) cannot install
+# drivers: pnputil is redirected and UpdateDriverForPlugAndPlayDevices fails with ERROR_IN_WOW64.
+# Re-run this script in the native 64-bit PowerShell.
+if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) {
+    $native = Join-Path $env:WINDIR "Sysnative\WindowsPowerShell\v1.0\powershell.exe"
+    if (Test-Path $native) {
+        $relaunch = @("-NoProfile", "-ExecutionPolicy", "Bypass", "-File", $PSCommandPath)
+        if ($Quiet) { $relaunch += "-Quiet" }
+        if ($UseWinget) { $relaunch += "-UseWinget" }
+        & $native @relaunch
+        exit $LASTEXITCODE
+    }
+}
 
 function Test-SecureBootOn {
     try {
@@ -62,7 +78,8 @@ if (-not (Test-IsAdmin)) {
     exit $proc.ExitCode
 }
 
-$archFolder = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x64" }
+$archFolder = if (Test-NativeArm64) { "arm64" } else { "x64" }
+$rebootRequired = $false
 $offlineRoot = Join-Path $PSScriptRoot "offline"
 $archRoot = Join-Path $offlineRoot $archFolder
 
@@ -166,45 +183,7 @@ if (Test-Path $vddSettingsPath) {
 "@ | Set-Content -Path $vddSettingsPath -Encoding UTF8
 }
 
-$installed = $false
-if ($infFile) {
-    Write-Host "Installing Virtual Display Driver INF: $($infFile.FullName)"
-    $nefconw = Get-ChildItem -Path $infFile.DirectoryName -Filter "nefconw.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
-
-    # Clean up any unbound/null Virtual Display Driver node from an earlier failed attempt
-    $staleNodes = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
-        $_.InstanceId -like 'ROOT\DISPLAY\*' -and ($_.FriendlyName -like '*Virtual Display*' -or ($_.HardwareID -and ($_.HardwareID -match 'MttVDD')))
-    }
-    foreach ($node in $staleNodes) {
-        $infProp = Get-PnpDeviceProperty -InstanceId $node.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue
-        if (-not $infProp -or [string]::IsNullOrWhiteSpace([string]$infProp.Data)) {
-            Write-Host "Removing unbound leftover device node $($node.InstanceId)..."
-            & pnputil.exe /remove-device $node.InstanceId | Out-Host
-        }
-    }
-
-    & pnputil.exe /add-driver $infFile.FullName | Out-Host
-    $pnpRc = $LASTEXITCODE
-    if ($pnpRc -ne 0 -and $pnpRc -ne 259 -and $pnpRc -ne 3010) {
-        if ($pnpRc -eq -2146762487) {
-            # 0x800B0109 CERT_E_UNTRUSTEDROOT: code integrity requires a Microsoft signature here.
-            Write-Host ""
-            Write-Host "Windows rejected the driver signature (0x800B0109). This PC only accepts Microsoft-signed display drivers." -ForegroundColor Yellow
-            Write-Host "Use a physical second monitor or an HDMI / USB-C dummy plug for Extend Mode, or Mirror Mode."
-        }
-        throw "pnputil /add-driver failed with exit code $pnpRc."
-    }
-
-    $existing = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
-        $_.InstanceId -like 'ROOT\DISPLAY\*' -and ($_.FriendlyName -like '*Virtual Display*' -or ($_.HardwareID -and ($_.HardwareID -match 'MttVDD')))
-    }
-    if (-not $existing) {
-        if ($nefconw) {
-            & $nefconw.FullName --create-device-node --hardware-id Root\MttVDD --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 | Out-Null
-            & $nefconw.FullName --install-driver --inf-path $infFile.FullName | Out-Null
-        } else {
-            Write-Host "Creating Root\MttVDD virtual display device node..."
-            Add-Type -TypeDefinition @"
+$vddInstallerType = @"
 using System;
 using System.Runtime.InteropServices;
 using System.Text;
@@ -249,6 +228,18 @@ public static class VddDevInstaller {
         IntPtr hwndParent, string HardwareId, string FullInfPath,
         uint InstallFlags, out bool bRebootRequired);
 
+    public static bool RebootRequired;
+
+    // Binds the given INF to existing Root\MttVDD nodes (e.g. after an upgrade).
+    public static int Update(string infPath, string hardwareId) {
+        bool reboot = false;
+        if (!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, hardwareId, infPath, INSTALLFLAG_FORCE, out reboot)) {
+            return Marshal.GetLastWin32Error();
+        }
+        if (reboot) RebootRequired = true;
+        return 0;
+    }
+
     public static int Install(string infPath, string hardwareId) {
         Guid displayClass = new Guid("4d36e968-e325-11ce-bfc1-08002be10318");
         IntPtr infoSet = SetupDiCreateDeviceInfoList(ref displayClass, IntPtr.Zero);
@@ -271,6 +262,7 @@ public static class VddDevInstaller {
             if (!UpdateDriverForPlugAndPlayDevices(IntPtr.Zero, hardwareId, infPath, INSTALLFLAG_FORCE, out reboot)) {
                 return Marshal.GetLastWin32Error();
             }
+            if (reboot) RebootRequired = true;
             return 0;
         } finally {
             SetupDiDestroyDeviceInfoList(infoSet);
@@ -278,13 +270,62 @@ public static class VddDevInstaller {
     }
 }
 "@
+
+$installed = $false
+if ($infFile) {
+    Write-Host "Installing Virtual Display Driver INF: $($infFile.FullName)"
+    $nefconw = Get-ChildItem -Path $infFile.DirectoryName -Filter "nefconw.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+
+    # Clean up any unbound/null Virtual Display Driver node from an earlier failed attempt
+    $staleNodes = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+        $_.InstanceId -like 'ROOT\DISPLAY\*' -and ($_.FriendlyName -like '*Virtual Display*' -or ($_.HardwareID -and ($_.HardwareID -match 'MttVDD')))
+    }
+    foreach ($node in $staleNodes) {
+        $infProp = Get-PnpDeviceProperty -InstanceId $node.InstanceId -KeyName 'DEVPKEY_Device_DriverInfPath' -ErrorAction SilentlyContinue
+        if (-not $infProp -or [string]::IsNullOrWhiteSpace([string]$infProp.Data)) {
+            Write-Host "Removing unbound leftover device node $($node.InstanceId)..."
+            & pnputil.exe /remove-device $node.InstanceId | Out-Host
+        }
+    }
+
+    & pnputil.exe /add-driver $infFile.FullName | Out-Host
+    $pnpRc = $LASTEXITCODE
+    if ($pnpRc -eq 3010) { $rebootRequired = $true }
+    if ($pnpRc -ne 0 -and $pnpRc -ne 259 -and $pnpRc -ne 3010) {
+        if ($pnpRc -eq -2146762487) {
+            # 0x800B0109 CERT_E_UNTRUSTEDROOT: code integrity requires a Microsoft signature here.
+            Write-Host ""
+            Write-Host "Windows rejected the driver signature (0x800B0109). This PC only accepts Microsoft-signed display drivers." -ForegroundColor Yellow
+            Write-Host "Use a physical second monitor or an HDMI / USB-C dummy plug for Extend Mode, or Mirror Mode."
+        }
+        throw "pnputil /add-driver failed with exit code $pnpRc."
+    }
+
+    $existing = Get-PnpDevice -Class Display -ErrorAction SilentlyContinue | Where-Object {
+        $_.InstanceId -like 'ROOT\DISPLAY\*' -and ($_.FriendlyName -like '*Virtual Display*' -or ($_.HardwareID -and ($_.HardwareID -match 'MttVDD')))
+    }
+    if (-not $existing) {
+        if ($nefconw) {
+            & $nefconw.FullName --create-device-node --hardware-id Root\MttVDD --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 | Out-Null
+            & $nefconw.FullName --install-driver --inf-path $infFile.FullName | Out-Null
+        } else {
+            Write-Host "Creating Root\MttVDD virtual display device node..."
+            Add-Type -TypeDefinition $vddInstallerType
             $rc = [VddDevInstaller]::Install($infFile.FullName, "Root\MttVDD")
             if ($rc -ne 0) {
                 throw "Failed to install Root\MttVDD device node (Win32 error $rc)"
             }
+            if ([VddDevInstaller]::RebootRequired) { $rebootRequired = $true }
         }
     } else {
-        Write-Host "Virtual Display Driver device node already exists; ensuring it is enabled..."
+        Write-Host "Virtual Display Driver device node already exists; updating its driver and enabling it..."
+        if (-not ('VddDevInstaller' -as [type])) { Add-Type -TypeDefinition $vddInstallerType }
+        # Bind the staged (possibly newer) package to the existing node; enabling alone keeps the old driver.
+        $rc = [VddDevInstaller]::Update($infFile.FullName, "Root\MttVDD")
+        if ($rc -ne 0) {
+            Write-Host "Updating the existing device's driver returned Win32 error $rc; keeping the installed one." -ForegroundColor Yellow
+        }
+        if ([VddDevInstaller]::RebootRequired) { $rebootRequired = $true }
         foreach ($dev in $existing) {
             Enable-PnpDevice -InstanceId $dev.InstanceId -Confirm:$false -ErrorAction SilentlyContinue | Out-Null
         }
@@ -309,6 +350,9 @@ if (-not $installed) {
     Write-Host "  3. Mirror Mode works right away without any virtual driver."
 } else {
     Write-Host "Virtual Display Driver setup complete." -ForegroundColor Green
+    if ($rebootRequired) {
+        Write-Host "Restart Windows to finish: the virtual display starts after the restart." -ForegroundColor Yellow
+    }
 }
 } catch {
     Write-Host "ERROR: $_" -ForegroundColor Red
@@ -325,3 +369,6 @@ if (-not $Quiet) {
     Write-Host ""
     Read-Host "Press Enter to close"
 }
+
+if ($rebootRequired) { exit $ExitRebootRequired }
+exit 0
